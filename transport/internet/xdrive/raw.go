@@ -25,7 +25,7 @@ import (
 
 const (
 	// Experimental marker: stock peers cannot consume inline descriptions.
-	rawProtocol     = "XDRVRAW2I"
+	rawProtocol     = "XDRVRAW2IB"
 	rawInlineMax    = 14 << 10
 	rawProbeInline  = true
 	rawTick         = 100 * time.Millisecond
@@ -410,9 +410,12 @@ func (s *rawStream) write() (err error) {
 		driveEvent(ctx, p.name, p.label, "scheduled", " bytes=", len(data), " ready_wait=", wait,
 			" backlog_bytes=", buf.Len(), " pending=", len(w.pending), " unread=", w.unread, " segment_limit=", limit)
 		covered := func(f driveFile) bool { return f.Description == p.ack }
-		if seq != 0 && len(data) <= rawInlineMax && strings.HasPrefix(meta.Description, "data:") {
+		if len(data) <= rawInlineMax && strings.HasPrefix(meta.Description, "data:") {
 			meta.Description += ":" + base64.RawStdEncoding.EncodeToString(data)
-			data = nil // Metadata-only PATCH; the previous media revision can remain readable.
+			data = nil // Metadata-only write; an older media revision can remain readable.
+			if seq == 0 {
+				meta.MimeType = "application/octet-stream" // A non-native file remains visible to discovery.
+			}
 			driveEvent(ctx, p.name, p.label, "inline_write")
 		}
 		publish := func(id string) (string, error) {
@@ -491,7 +494,7 @@ func readInline(description, label string) ([]byte, error) {
 	if !ok {
 		return nil, nil
 	}
-	if label == "0" || len(encoded) == 0 || len(encoded) > base64.RawStdEncoding.EncodedLen(rawInlineMax) {
+	if len(encoded) == 0 || len(encoded) > base64.RawStdEncoding.EncodedLen(rawInlineMax) {
 		return nil, errDriveScope
 	}
 	b, err := base64.RawStdEncoding.Strict().DecodeString(encoded)
@@ -499,6 +502,17 @@ func readInline(description, label string) ([]byte, error) {
 		return nil, errDriveScope
 	}
 	return b, nil
+}
+
+// Inspect the folder-scoped first publication without trusting stale media fields for inline data.
+func rawBootstrap(f driveFile) (size int64, direct bool) {
+	if data, err := readInline(f.Description, "0"); err == nil && data != nil {
+		return int64(len(data)), true
+	}
+	if f.Description == "data:0" && f.Size > 0 && f.Size <= rawMinFile {
+		return f.Size, f.MimeType == rawMediaType(f.Description, f.Size)
+	}
+	return 0, false
 }
 
 func (j *rawRead) matches(f driveFile) bool {
@@ -799,15 +813,15 @@ func (s *rawStream) read(first *driveFile) {
 					s.fail(errDriveScope)
 					return
 				}
-				if n == 0 && first != nil && first.Revision != "" {
-					f = *first // Discovery already identified this immutable revision.
+				if n == 0 && first != nil && (first.Revision != "" || strings.HasPrefix(first.Description, "data:0:")) {
+					f = *first // Discovery already identified this slot-zero publication.
 				}
 				if f.ID == "" && known[i] != "" {
 					f = driveFile{Name: key, ID: known[i]}
 				}
 				if f.ID != "" {
 					if n == 0 {
-						direct = f.Description == "data:0" && f.MimeType == rawMediaType("data:0", f.Size)
+						_, direct = rawBootstrap(f)
 						if !s.server && sleepContext(ctx, 2*rawTick) != nil {
 							return
 						}

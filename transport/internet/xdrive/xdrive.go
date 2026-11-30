@@ -303,7 +303,8 @@ func (l *Listener) acceptBanks(logCtx context.Context, drive *driveStorage) {
 		now := time.Now()
 		for _, entry := range entries {
 			id, f := entry.Name, entry.file
-			if f.Description != "data:0" || f.Size <= 0 || f.Size > rawMinFile || !now.Before(entry.created.Add(l.sessionTTL)) {
+			size, _ := rawBootstrap(*f)
+			if size == 0 || !now.Before(entry.created.Add(l.sessionTTL)) {
 				continue
 			}
 			if _, seen := l.handled[id]; seen {
@@ -314,7 +315,7 @@ func (l *Listener) acceptBanks(logCtx context.Context, drive *driveStorage) {
 			if err == nil {
 				l.idle.Delete(id)
 				l.handled[id] = now
-				driveEvent(logCtx, f.Name, f.Description, "discovered", " bytes=", f.Size, " list_elapsed=", now.Sub(start))
+				driveEvent(logCtx, f.Name, "data:0", "discovered", " bytes=", size, " list_elapsed=", now.Sub(start))
 				errors.LogInfo(logCtx, "accepted session ", id)
 				l.addConn(newRawConn(l.ctx, storage.(*driveStorage), l.sessionTTL, id, f, release))
 			}
