@@ -92,6 +92,7 @@ type publication struct {
 	seq       int64
 	at        time.Time
 	ack, done chan struct{}
+	uploaded  chan struct{} // Split credit only. Closed after put succeeds.
 }
 
 // Each pair is downlink then uplink, so a prefix covers both initial windows.
@@ -177,6 +178,7 @@ type rawStream struct {
 	writeDone, readDone, pollDone chan struct{}
 	view                          atomic.Pointer[rawView] // One folder-scoped snapshot covers both directions.
 	through                       atomic.Int64            // Highest observed ordered receipt.
+	credit                        *signal.Notifier        // Only the single writer waits for ordered retirement.
 	limit, pending                atomic.Int32
 }
 
@@ -186,6 +188,9 @@ func newRawStream(ctx context.Context, store *driveStorage, ttl time.Duration, s
 		short: shortVariant(), shortID: shortSessionID.Add(1), Conn: c, rawBank: newRawBank(session), store: store, sessionTTL: ttl, session: session, local: clientBank,
 		inputStop: done.New(), lock: make(chan struct{}, 1),
 		input: make(chan []byte), output: make(chan []byte, 2), writeDone: make(chan struct{}), readDone: make(chan struct{}), pollDone: make(chan struct{}),
+	}
+	if os.Getenv("XRAY_XDRIVE_SPLIT_CREDIT") == "1" {
+		s.credit = signal.NewNotifier()
 	}
 	if discovery != nil {
 		s.local = serverBank
@@ -499,7 +504,12 @@ func (s *rawStream) observeSlots(files driveFiles, width int, start time.Time) (
 			}
 			delay := listed.Sub(p.at)
 			lag = max(lag, delay)
-			s.through.Store(max(s.through.Load(), p.seq))
+			if p.seq > s.through.Load() {
+				s.through.Store(p.seq)
+				if s.credit != nil {
+					s.credit.Signal()
+				}
+			}
 			driveEvent(s.ctx, slot.key, dataTag(p.seq), "receipt_seen", " since_schedule=", delay, " snapshot_age=", time.Since(listed))
 			close(p.ack)
 		}
@@ -548,9 +558,37 @@ func (s *rawStream) awaitPublishFrontier(ctx context.Context, seq int64, ready t
 	key, label := s.slot(s.local, seq).key, dataTag(seq)
 	started := time.Now()
 	driveEvent(ctx, key, label, "frontier_wait", " prior_seq=", priorSeq, " ready_wait=", started.Sub(ready))
-	err := s.await(ctx, prior.done, ready)
+	var err error
+	if s.credit == nil {
+		err = s.await(ctx, prior.done, ready)
+	} else if err = s.await(ctx, prior.uploaded, ready); err == nil {
+		err = s.awaitPeerRetirement(ctx, priorSeq, ready)
+		if through := s.through.Load(); err == nil && through > priorSeq && !isClosedChan(prior.ack) {
+			driveEvent(ctx, "s"+strconv.FormatInt(seq%rawSlots, 10), label, "split_credit_release", " prior_seq=", priorSeq, " through=", through)
+		}
+	}
 	driveEvent(ctx, key, label, "frontier_wait_done", " prior_seq=", priorSeq, " elapsed=", time.Since(started), " ok=", err == nil)
 	return err
+}
+
+// readWindow retires its heads in order before launching each asynchronous
+// receipt. A later exact receipt thus qualifies the window, but not slot reuse.
+func (s *rawStream) awaitPeerRetirement(ctx context.Context, seq int64, ready time.Time) error {
+	for s.through.Load() < seq {
+		left := s.remaining(ready)
+		if left <= 0 {
+			return errors.New("Drive slot made no progress")
+		}
+		select {
+		case <-s.credit.Wait():
+		case <-s.pollDone:
+			return cmp.Or[error](context.Cause(ctx), errBankClosed)
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(left):
+		}
+	}
+	return ctx.Err()
 }
 
 func (s *rawStream) shortEligible(seq int64, size int) bool {
@@ -666,6 +704,9 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 		data := buf[:n:n] // Future appends start after this immutable publication.
 		buf = buf[n:]
 		p := &publication{size: int64(n), seq: seq, at: time.Now(), ack: make(chan struct{}), done: make(chan struct{})}
+		if s.credit != nil {
+			p.uploaded = make(chan struct{})
+		}
 		slot.publication.Store(p)
 		label := dataTag(seq)
 		pending := s.pending.Add(1) - 1
@@ -686,6 +727,9 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 			driveEvent(ctx, slot.key, label, "upload_done", " elapsed=", time.Since(p.at), " ok=", err == nil)
 			if err != nil {
 				return err
+			}
+			if p.uploaded != nil {
+				close(p.uploaded)
 			}
 			if err = s.await(ctx, p.ack, p.at); err != nil {
 				return err
