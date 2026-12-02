@@ -172,6 +172,7 @@ type slotDirection struct {
 
 type slotWriter struct {
 	slotDirection
+	bulk                          *bulkSizer
 	flight                        *semaphore.Weighted
 	limit                         int64
 	input, first                  chan []byte
@@ -210,6 +211,7 @@ func newSlotWriter(dir slotDirection) *slotWriter {
 		writeToken: make(chan struct{}, 1), done: make(chan struct{}),
 		stored: make([]chan struct{}, len(dir.table.Slots)),
 	}
+	w.bulk = newBulkSizer(dir)
 	w.acked.Store(-1)
 	w.setRate(0)
 	w.markProgress()
@@ -274,7 +276,20 @@ func (w *slotWriter) waitCredit(size int64) bool {
 		ctx, cancel := context.WithTimeout(context.WithValue(w.ctx, headKey{}, true), 15*time.Second)
 		ack, err := w.readCredit(ctx, w.next-1)
 		cancel()
-		w.nextCredit = time.Now().Add(100 * time.Millisecond)
+		now := time.Now()
+		w.nextCredit = now.Add(100 * time.Millisecond)
+		if a := w.bulk; a != nil {
+			switch {
+			case w.store.cooling():
+				a.interrupt("pressure", now)
+			case err != nil:
+				a.interrupt("error", now)
+			case ack.Seq > acked:
+				a.credit(acked, ack.Seq, now)
+			default:
+				a.checkQuiet(now)
+			}
+		}
 		switch {
 		case err == nil && ack.Seq > acked:
 			if !w.store.cooling() {
@@ -312,7 +327,7 @@ func (w *slotWriter) publish(f slotFrame, credit time.Duration) {
 
 func (w *slotWriter) busy() int { return int(w.active.Load()) }
 
-func (w *slotWriter) submit(data []byte) {
+func (w *slotWriter) submit(data []byte, plan bulkPlan) {
 	size := int64(len(data))
 	start := time.Now()
 	// A minimum charge bounds the worker count as well as the total unfinished bytes.
@@ -333,6 +348,9 @@ func (w *slotWriter) submit(data []byte) {
 	pos := f.seq % int64(len(w.stored))
 	prior, stored := w.stored[pos], make(chan struct{})
 	w.stored[pos], w.through[pos] = stored, w.mediaSent
+	if w.bulk != nil {
+		w.bulk.assigned(f.seq, len(data), plan, time.Now())
+	}
 	w.active.Add(1)
 	go func() {
 		defer close(stored)
@@ -348,10 +366,10 @@ func (w *slotWriter) submit(data []byte) {
 }
 
 // Start with any overflow from the preceding frame, preserving its arrival time.
-func (w *slotWriter) gather(buf []byte) ([]byte, []byte) {
+func (w *slotWriter) gather(buf []byte, plan *bulkPlan) ([]byte, []byte) {
 	var flush <-chan time.Time
 	var oldest time.Time
-	for len(buf) < w.frame {
+	for len(buf) < plan.target {
 		switch {
 		case len(buf) == 0:
 			buf = nil // Do not retain a fully consumed handoff while idle.
@@ -365,6 +383,9 @@ func (w *slotWriter) gather(buf []byte) ([]byte, []byte) {
 		select {
 		case p := <-w.input:
 			w.lastInput = time.Now()
+			if len(buf) == 0 && w.bulk != nil {
+				*plan = w.bulkPlan(w.lastInput)
+			}
 			if len(buf) != 0 {
 				p = append(buf, p...)
 			}
@@ -381,28 +402,44 @@ func (w *slotWriter) gather(buf []byte) ([]byte, []byte) {
 		}
 		return buf, nil
 	}
-	return buf[:w.frame:w.frame], buf[w.frame:]
+	return buf[:plan.target:plan.target], buf[plan.target:]
 }
 
 func (w *slotWriter) run() {
 	defer close(w.done)
 	var lastBurst time.Time
-	for buf, tail := w.gather(nil); len(buf) > 0 && w.ctx.Err() == nil; buf, tail = w.gather(tail) {
+	var tail []byte
+	if w.bulk != nil {
+		defer func() {
+			why := "unexposed"
+			if w.bulk.state == "settled" {
+				why = "complete"
+			}
+			w.bulk.emit("result", why, time.Now())
+		}()
+	}
+	for w.ctx.Err() == nil {
+		plan := w.bulkPlan(time.Now())
+		buf, rest := w.gather(tail, &plan)
+		if len(buf) == 0 || w.ctx.Err() != nil {
+			break
+		}
+		tail = rest
 		busy := w.busy()
 		free := len(w.through) - int(w.next-w.acked.Load()-1)
 		wave := min(slotReadAhead, min(32, len(w.stored))-busy, free)
-		if busy >= slotBusyUploads || len(buf) == w.frame || time.Since(lastBurst) < w.eagerWindow {
+		if busy >= slotBusyUploads || len(buf) == plan.target || time.Since(lastBurst) < w.eagerWindow {
 			wave = min(wave, slotPollAhead)
 		}
 		if len(buf) > slotPollAhead*slotInlineLimit {
 			lastBurst = time.Now()
 		}
-		size := w.frame
+		size := plan.target
 		if busy < 2*slotBusyUploads && len(buf) <= wave*slotInlineLimit && !w.store.cooling() {
 			size = slotInlineLimit
 		}
 		for chunk := range slices.Chunk(buf, size) {
-			w.submit(chunk)
+			w.submit(chunk, plan)
 		}
 	}
 	for _, done := range w.stored {
