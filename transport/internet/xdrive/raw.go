@@ -87,6 +87,7 @@ type rawSlot struct {
 type publication struct {
 	seq       int64
 	at        time.Time
+	ackAt     time.Time // Published by closing ack.
 	ack, done chan struct{}
 }
 
@@ -454,6 +455,7 @@ func (s *rawStream) observeSlots(files driveFiles, width int, start time.Time) (
 			lag = max(lag, delay)
 			s.through.Store(max(s.through.Load(), p.seq))
 			driveEvent(s.ctx, slot.key, dataTag(p.seq), "receipt_seen", " since_schedule=", delay, " snapshot_age=", time.Since(listed))
+			p.ackAt = listed
 			close(p.ack)
 		}
 	}
@@ -517,10 +519,15 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 		err = cmp.Or(g.Wait(), err)
 	}()
 	var seq int64
+	tuner := optInWriteTuner()
 	stop := s.inputStop.Wait()
 	for stop != nil || len(buf) != 0 {
 		var input chan []byte
-		if stop != nil && len(buf) < int(s.limit.Load()) {
+		inputLimit := int(s.limit.Load())
+		if tuner != nil {
+			inputLimit = tuner.limit(ctx, inputLimit, seq-s.through.Load()-1, s.store.cooling())
+		}
+		if stop != nil && len(buf) < inputLimit {
 			input = s.input
 		}
 		select {
@@ -561,12 +568,20 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 		if unread >= rawReserve {
 			limit = rawMinFile
 		}
+		cooling := tuner != nil && s.store.cooling()
+		if tuner != nil {
+			limit = tuner.limit(ctx, limit, unread, cooling)
+		}
 		n := min(len(buf), limit)
 		data := buf[:n:n] // Future appends start after this immutable publication.
 		buf = buf[n:]
 		p := &publication{seq: seq, at: time.Now(), ack: make(chan struct{}), done: make(chan struct{})}
 		slot.publication.Store(p)
 		label := dataTag(seq)
+		var sample *writeTuneWindow
+		if !cooling {
+			sample = tuner.track(ctx, slot.key, label, p.at, limit, n, unread)
+		}
 		driveEvent(ctx, slot.key, label, "scheduled", " bytes=", len(data), " ready_wait=", p.at.Sub(ready), " backlog_bytes=", len(buf), " pending=", s.pending.Add(1)-1, " unread=", unread, " segment_limit=", limit)
 		g.Go(func() error {
 			defer s.pending.Add(-1)
@@ -585,6 +600,9 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 			}
 			s.markProgress()
 			close(p.done)
+			if sample != nil {
+				tuner.finish(ctx, slot.key, label, sample, limit, p.at, p.ackAt, time.Now())
+			}
 			return nil
 		})
 		ready = p.at
