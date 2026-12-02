@@ -467,19 +467,20 @@ func (s *rawStream) Close() error {
 }
 
 type rawRead struct {
-	cancel   context.CancelFunc
-	slot     driveFile // Identity from a folder-scoped lookup; may describe a previous lap.
-	seq      int64
-	label    string
-	direct   <-chan rawPrefix
-	data     chan []byte
-	head     chan struct{}
-	headAt   time.Time                 // Set before closing head; queued readers do not run a head timeout.
-	prefix   atomic.Pointer[rawPrefix] // A direct prefix accepted before the revision GET can be skipped.
-	offset   int64
-	revision driveFile // Published by the revision worker before its first chunk or channel close.
-	err      error
-	selected time.Time
+	cancel        context.CancelFunc
+	slot          driveFile // Identity from a folder-scoped lookup; may describe a previous lap.
+	seq           int64
+	label         string
+	direct        <-chan rawPrefix
+	knownRevision chan driveFile
+	data          chan []byte
+	head          chan struct{}
+	headAt        time.Time                 // Set before closing head; queued readers do not run a head timeout.
+	prefix        atomic.Pointer[rawPrefix] // A direct prefix accepted before the revision GET can be skipped.
+	offset        int64
+	revision      driveFile // Published by the revision worker before its first chunk or channel close.
+	err           error
+	selected      time.Time
 }
 
 func rawMediaType(description string, size int64) string {
@@ -510,6 +511,7 @@ func (j *rawRead) matches(f driveFile) bool {
 func (s *rawStream) readRevision(ctx context.Context, j *rawRead) error {
 	start := time.Now()
 	reported := false
+	var confirmed driveFile
 	for {
 		v := s.view.Load()
 		f := v.at(j.slot.Name)
@@ -521,6 +523,13 @@ func (s *rawStream) readRevision(ctx context.Context, j *rawRead) error {
 		}
 		if j.matches(j.slot) {
 			f = j.slot // Includes the revision obtained by listener discovery.
+		}
+		if confirmed.ID != "" {
+			if j.matches(f) && (f.Description != confirmed.Description || f.Revision != confirmed.Revision ||
+				f.Size != confirmed.Size || f.MimeType != confirmed.MimeType) {
+				return errDriveScope
+			}
+			f = confirmed
 		}
 		if j.matches(f) {
 			if data, err := readInline(f.Description, j.label); err != nil {
@@ -555,8 +564,11 @@ func (s *rawStream) readRevision(ctx context.Context, j *rawRead) error {
 				return errors.New("timed out waiting for Drive sequence ", j.seq)
 			}
 		}
-		if err := waitContext(ctx, v.changed); err != nil {
-			return err
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-v.changed:
+		case confirmed = <-j.knownRevision:
 		}
 	}
 }
@@ -656,7 +668,16 @@ func (s *rawStream) probeSlot(ctx context.Context, j *rawRead, result chan<- raw
 	}
 }
 
-// Only the current ordered head adds a metadata probe alongside its stock media probe.
+func (j *rawRead) matchesProbedRevision(f driveFile) bool {
+	if f.Size <= 0 || f.Size > rawMaxFile || !driveIDPattern.MatchString(f.Revision) ||
+		f.MimeType != rawMediaType(f.Description, f.Size) {
+		return false
+	}
+	return f.Description == "data:"+j.label ||
+		f.Description == "heartbeat:"+j.label && f.Size >= 100 && f.Size <= 1000
+}
+
+// The ordered head probes metadata once per tick. A raw match is still read by immutable revision.
 func (s *rawStream) probeInline(ctx context.Context, j *rawRead, result chan<- rawPrefix) {
 	if waitContext(ctx, j.head) != nil {
 		return
@@ -671,11 +692,16 @@ func (s *rawStream) probeInline(ctx context.Context, j *rawRead, result chan<- r
 			return
 		}
 		if !s.store.cooling() {
-			f, err := s.store.readFile(client, j.slot.ID, "id,name,parents,trashed,description")
+			f, err := s.store.readFile(client, j.slot.ID, "id,name,parents,trashed,description,size,mimeType,headRevisionId")
 			if err == nil && f.ID == j.slot.ID && f.Name == j.slot.Name && !f.Trashed && slices.Contains(f.Parents, s.store.folder) {
 				if data, err := readInline(f.Description, j.label); err == nil && data != nil {
 					p := rawPrefix{description: "data:" + j.label, inline: f.Description, size: int64(len(data)), data: data}
 					sendUntil(ctx, result, p, nil, nil)
+					return
+				}
+				if j.matchesProbedRevision(f) {
+					driveEvent(ctx, f.Name, f.Description, "metadata_revision_hit", " bytes=", f.Size)
+					sendUntil(ctx, j.knownRevision, f, nil, nil)
 					return
 				}
 			}
@@ -769,14 +795,10 @@ func (s *rawStream) read(first *driveFile) {
 	defer clears.Wait()
 	defer cancel()
 	jobs := make(chan *rawRead, rawReadAhead-1)
-	budget := time.NewTicker(rawTick)
-	defer budget.Stop()
 	reads.Go(func() {
 		defer close(jobs)
 		var known [rawSlots]string
 		var direct bool
-		// A job may probe once its predecessor one probe window back has drained.
-		predecessors := make([]<-chan struct{}, min(4, max(1, cap(s.store.permits[mediaLane])/4)))
 		if first != nil {
 			known[0] = first.ID
 			if sleepContext(ctx, 2*rawTick) != nil {
@@ -815,20 +837,11 @@ func (s *rawStream) read(first *driveFile) {
 					known[i] = f.ID
 					jobCtx, stop := context.WithCancel(ctx)
 					j := &rawRead{slot: f, seq: n, label: label, cancel: stop, data: make(chan []byte, rawMaxFile/rawChunk+1), head: make(chan struct{}), selected: time.Now()}
-					index := n % int64(len(predecessors))
-					after := predecessors[index]
-					predecessors[index] = jobCtx.Done()
-					if direct && !j.matches(f) {
+					if direct && rawProbeInline && !j.matches(f) {
 						result := make(chan rawPrefix, 1)
 						j.direct = result
-						if rawProbeInline {
-							reads.Go(func() { s.probeInline(jobCtx, j, result) })
-						}
-						reads.Go(func() {
-							if after == nil || waitContext(jobCtx, after) == nil {
-								s.probeSlot(jobCtx, j, result, budget.C)
-							}
-						})
+						j.knownRevision = make(chan driveFile, 1)
+						reads.Go(func() { s.probeInline(jobCtx, j, result) })
 					}
 					if sendUntil(ctx, jobs, j, nil, nil) != nil {
 						j.cancel()
