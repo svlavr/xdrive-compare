@@ -15,7 +15,7 @@ import (
 
 const (
 	rawWindowReads          = 10
-	rawWindowLookaheadDelay = 500 * time.Millisecond
+	rawWindowLookaheadDelay = 900 * time.Millisecond
 )
 
 type rawWindowResult struct {
