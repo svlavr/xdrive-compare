@@ -147,15 +147,16 @@ func frameBody(kind byte, seq int64, payload []byte) []byte {
 
 type slotWriter struct {
 	slotDirection
-	input          chan []byte
-	lock, done     chan struct{}
-	acked, started atomic.Int64
+	input                  chan []byte
+	lock, done, creditWake chan struct{}
+	acked, started, wanted atomic.Int64
 }
 
 func newSlotWriter(d slotDirection) *slotWriter {
-	w := &slotWriter{slotDirection: d, input: make(chan []byte), lock: make(chan struct{}, 1), done: make(chan struct{})}
+	w := &slotWriter{slotDirection: d, input: make(chan []byte), lock: make(chan struct{}, 1), done: make(chan struct{}), creditWake: make(chan struct{}, 1)}
 	w.acked.Store(-1)
 	w.started.Store(-1)
+	w.wanted.Store(-1)
 	go w.run()
 	return w
 }
@@ -175,19 +176,38 @@ func (w *slotWriter) writeUntil(p []byte, deadline, closing <-chan struct{}) (in
 	return n, nil
 }
 
+// Demand can come from the writer or an unconfirmed write's readback.
+func (w *slotWriter) requestCredit(through int64) {
+	for old := w.wanted.Load(); through > old; old = w.wanted.Load() {
+		if w.wanted.CompareAndSwap(old, through) {
+			select {
+			case w.creditWake <- struct{}{}:
+			default:
+			}
+			return
+		}
+	}
+}
+
 func (w *slotWriter) pollCredit(ctx context.Context) {
-	for delay := 300 * time.Millisecond; sleepContext(ctx, delay) == nil; {
-		delay = w.store.cadence(300 * time.Millisecond)
+	for ctx.Err() == nil {
 		n := w.acked.Load() + 1
-		if n > w.started.Load() {
+		if n > w.wanted.Load() {
+			if waitContext(ctx, w.creditWake) != nil {
+				return
+			}
 			continue
 		}
 		f, err := w.store.readFile(ctx, w.id(n), "description")
 		if err == nil && f.Description == "READ:"+strconv.FormatInt(n, 10) {
 			w.acked.Store(n) // Only a contiguous run of confirmed clears grants credit.
-			delay = 0
-		} else if isAuthError(err) {
+			continue
+		}
+		if isAuthError(err) {
 			w.fail(err)
+			return
+		}
+		if sleepContext(ctx, w.store.cadence(300*time.Millisecond)) != nil {
 			return
 		}
 	}
@@ -238,6 +258,9 @@ func (w *slotWriter) run() {
 		if finished && lastAck == seq-1 {
 			return
 		}
+		if closing == nil || seq-depth+1 > lastAck {
+			w.requestCredit(seq - 1)
+		}
 		if closing != nil && buf.Len() == 0 && time.Since(lastFrame) < slotHeartbeat {
 			continue
 		}
@@ -265,7 +288,13 @@ func (w *slotWriter) run() {
 		writes.Go(func() error {
 			defer close(stored)
 			desc := fmt.Sprintf("%c:%d", kind, seq)
-			return w.store.writeFile(ctx, w.id(seq), "", desc, wire, func(string) bool { return w.acked.Load() >= seq })
+			return w.store.writeFile(ctx, w.id(seq), "", desc, wire, func(observed string) bool {
+				if w.acked.Load() >= seq || observed != "" && observed == "READ:"+desc[2:] {
+					return true
+				}
+				w.requestCredit(seq)
+				return false
+			})
 		})
 	}
 }
@@ -480,7 +509,11 @@ func (r *slotReader) run() {
 				n, err := strconv.ParseInt(number, 10, 64)
 				return err == nil && n > j.seq && r.id(n) == r.id(j.seq) && slices.Contains([]string{"D", "E", "F", "READ"}, kind)
 			}
-			err := r.store.writeFile(r.ctx, r.id(j.seq), "", fmt.Sprintf("READ:%d", j.seq), frameBody('R', j.seq, nil), covered)
+			var body []byte
+			if j.kind != 'E' {
+				body = frameBody('R', j.seq, nil)
+			} // An EMPTY frame already has a marker-sized media body.
+			err := r.store.writeFile(r.ctx, r.id(j.seq), "", fmt.Sprintf("READ:%d", j.seq), body, covered)
 			r.failOn(err)
 			return err
 		})
