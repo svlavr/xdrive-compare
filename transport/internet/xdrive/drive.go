@@ -293,17 +293,37 @@ func (s *driveStorage) pace(ctx context.Context, interval time.Duration) error {
 	}
 }
 
-func multipartBody(metadata, data []byte) ([]byte, string) {
+func multipartBody(metadata, data []byte) ([][]byte, string) {
 	for {
 		boundary := rand.Text()
-		body := slices.Concat(
-			[]byte("--"+boundary+"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"), metadata,
-			[]byte("\r\n--"+boundary+"\r\nContent-Type: application/octet-stream\r\n\r\n"),
-			data, []byte("\r\n--"+boundary+"--\r\n"),
-		)
-		if bytes.Count(body, []byte(boundary)) == 3 { // No collision in metadata, media, or across a tag.
-			return body, "multipart/related; boundary=" + boundary
+		// The part separators include CRLF, so a base32 boundary cannot straddle
+		// these slices. Each delimiter contributes exactly one intentional match.
+		if bytes.Contains(metadata, []byte(boundary)) || bytes.Contains(data, []byte(boundary)) {
+			continue
 		}
+		return [][]byte{
+			[]byte("--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"), metadata,
+			[]byte("\r\n--" + boundary + "\r\nContent-Type: application/octet-stream\r\n\r\n"), data,
+			[]byte("\r\n--" + boundary + "--\r\n"),
+		}, "multipart/related; boundary=" + boundary
+	}
+}
+
+// Each admitted attempt owns a fresh reader over the same immutable parts.
+func driveBodyReader(parts [][]byte) (io.Reader, int64) {
+	switch len(parts) {
+	case 0:
+		return nil, 0
+	case 1:
+		return bytes.NewReader(parts[0]), int64(len(parts[0]))
+	default:
+		readers := make([]io.Reader, len(parts))
+		var length int64
+		for i, part := range parts {
+			readers[i] = bytes.NewReader(part)
+			length += int64(len(part))
+		}
+		return io.MultiReader(readers...), length
 	}
 }
 
@@ -364,7 +384,7 @@ var (
 
 type driveClock struct{ served, observed time.Time } // Drive and local times at header arrival.
 
-func (s *driveStorage) request(ctx context.Context, lane driveLane, method, target, contentType string, body []byte, limit int64, clock *driveClock) (data []byte, err error) {
+func (s *driveStorage) request(ctx context.Context, lane driveLane, method, target, contentType string, body [][]byte, limit int64, clock *driveClock) (data []byte, err error) {
 	read := method == http.MethodGet
 	stream, _ := ctx.Value(mediaReadKey{}).(*mediaRead)
 	head, _ := ctx.Value(mediaHeadKey{}).(<-chan struct{})
@@ -381,7 +401,8 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 			_, retry := err.(tokenRetry) // No file request has been sent yet.
 			return retry, err
 		}
-		req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
+		reader, length := driveBodyReader(body)
+		req, err := http.NewRequestWithContext(ctx, method, target, reader)
 		if err != nil {
 			return false, err
 		}
@@ -392,6 +413,7 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 		} else if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
 		}
+		req.ContentLength = length
 		req.GetBody = nil // Reads have no body; never let the transport rewind an upload.
 		resp, err := s.clients[lane].Do(req)
 		if err != nil {
@@ -474,6 +496,7 @@ func (s *driveStorage) writeFile(ctx context.Context, id, name, description stri
 		f.MimeType, f.Parents = "application/octet-stream", []string{s.folder}
 	}
 	md, _ := json.Marshal(f)
+	body := [][]byte{md}
 	path += "?fields=id&supportsAllDrives=true"
 	lane, target, typ := metadataLane, filesURL+path, "application/json"
 	if payload != nil {
@@ -481,9 +504,9 @@ func (s *driveStorage) writeFile(ctx context.Context, id, name, description stri
 		if len(payload) > slotHeader {
 			lane = mediaLane
 		} // Tiny clears do not queue behind bulk uploads.
-		md, typ = multipartBody(md, payload)
+		body, typ = multipartBody(md, payload)
 	}
-	data, err := s.request(ctx, lane, method, target, typ, md, 4096, nil)
+	data, err := s.request(ctx, lane, method, target, typ, body, 4096, nil)
 	var reply driveFile
 	if err == nil && json.Unmarshal(data, &reply) == nil && reply.ID == id {
 		return nil
