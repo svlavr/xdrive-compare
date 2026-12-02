@@ -436,25 +436,36 @@ func (r *slotReader) fetch(ctx context.Context, j *slotRead) error {
 	return nil
 }
 
-// Drain the ordered delivery queue in batches. Every clear in a batch must
-// have committed before its watermark can free even one slot for the next lap.
-func (r *slotReader) receipts(in <-chan int64) error {
-	for first := range in {
-		last := first
-		for range len(in) {
-			last = <-in
-		}
+type slotReceipt struct {
+	seq  int64
+	kind byte
+}
+
+// Clear nonempty deliveries and FIN before the watermark permits reuse.
+// An EMPTY body is already the same size as the READ marker.
+func (r *slotReader) receipts(in <-chan slotReceipt) error {
+	for last := range in {
+		queued := len(in)
 		g, ctx := errgroup.WithContext(r.ctx)
 		g.SetLimit(16)
-		for n := first; n <= last; n++ {
+		clear := func(receipt slotReceipt) {
+			if receipt.kind == 'E' {
+				return
+			}
+			n := receipt.seq
 			g.Go(func() error {
 				return r.store.writeFile(ctx, r.id(n), "", fmt.Sprintf("READ:%d", n), frameBody('R', n, nil), nil)
 			})
 		}
+		clear(last)
+		for range queued {
+			last = <-in
+			clear(last)
+		}
 		if err := g.Wait(); err != nil {
 			return err
 		}
-		if err := r.store.writeFile(r.ctx, r.table.Watermark, "", strconv.FormatInt(last, 10), nil, nil); err != nil {
+		if err := r.store.writeFile(r.ctx, r.table.Watermark, "", strconv.FormatInt(last.seq, 10), nil, nil); err != nil {
 			return err
 		}
 	}
@@ -467,7 +478,7 @@ func (r *slotReader) run() {
 	ctx, cancel := context.WithCancel(r.ctx)
 	var workers sync.WaitGroup
 	defer workers.Wait()
-	acks := make(chan int64, len(r.table.Slots))
+	acks := make(chan slotReceipt, len(r.table.Slots))
 	workers.Go(func() { r.failOn(r.receipts(acks)) })
 	defer close(acks)
 	defer cancel()
@@ -526,7 +537,7 @@ func (r *slotReader) run() {
 			adjusted = time.Now()
 			misses = 0
 		}
-		if sendUntil(ctx, acks, j.seq, nil, nil) != nil || j.kind == 'F' {
+		if sendUntil(ctx, acks, slotReceipt{seq: j.seq, kind: j.kind}, nil, nil) != nil || j.kind == 'F' {
 			return
 		}
 	}
