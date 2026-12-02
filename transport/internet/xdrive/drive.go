@@ -521,6 +521,7 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 	read := method == http.MethodGet
 	stream, _ := ctx.Value(mediaReadKey{}).(*mediaRead)
 	unauthorized := 0
+	initRetried := false
 	dispatched := false
 	trace, tracing := ctx.Value(driveTraceKey{}).(driveTrace)
 	if read && (trace.op == "upload" || trace.op == "receipt" || trace.op == "setup") {
@@ -541,7 +542,7 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 			return retry, err
 		}
 		requestCtx := ctx
-		if upload != nil && method == http.MethodPut || ctx.Value(reservedCreateKey{}) != nil {
+		if upload != nil || ctx.Value(reservedCreateKey{}) != nil {
 			timeout := setupCreateAttemptTimeout
 			if upload != nil {
 				timeout = driveUploadAttemptTimeout
@@ -608,6 +609,10 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 			}()
 		}
 		if err != nil {
+			if upload != nil && method == http.MethodPatch && requestCtx.Err() == context.DeadlineExceeded &&
+				ctx.Err() == nil && stderrors.Is(err, context.DeadlineExceeded) {
+				return false, errUploadInitDeadline
+			}
 			// A failed dial never sent the mutation. Once connected, an ambiguous write needs readback.
 			dial, ok := stderrors.AsType[*net.OpError](err)
 			retry := read && errors.Cause(err) != errSessionClosed || ok && dial.Op == "dial"
@@ -687,6 +692,13 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 			if err != errLookaheadBudget {
 				break
 			}
+		}
+		// An expired INIT may have allocated an unused session, but no DATA
+		// has been sent to it. Make at most one further physical INIT.
+		if initRetried && dispatched {
+			retry = false
+		} else if err == errUploadInitDeadline {
+			initRetried, retry = true, true
 		}
 		if stream != nil && errors.Cause(err) == errStalled {
 			stream.stalled = stream.lane
@@ -872,6 +884,8 @@ const (
 	driveUploadAttemptTimeout = 12 * time.Second
 	driveUploadMaxSteps       = 8
 )
+
+var errUploadInitDeadline = fmt.Errorf("Drive resumable initiation: %w", context.DeadlineExceeded)
 
 type driveUploadRequest struct {
 	headers http.Header
