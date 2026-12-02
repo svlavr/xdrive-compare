@@ -774,8 +774,11 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job, previous *rawWindow
 	}
 	// Phase only the first attempt. A missing predecessor ID cannot hold a
 	// known successor, and promotion ends the wait even after a window slide.
+	phase := "initial"
+	previousKnown := false
 	if previous != nil && !isClosedChan(job.head) {
 		if previous.known() != "" {
+			previousKnown = true
 			if err := waitContext(ctx, previous.started); err != nil {
 				return err
 			}
@@ -784,11 +787,14 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job, previous *rawWindow
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-job.head:
+			phase = "head"
 		case <-time.After(rawReadStagger):
+			phase = "timer"
 		}
 	}
 	close(job.started)
-	var complete, reportedStale bool
+	driveEvent(ctx, job.key, label, "window_eligible", " phase=", phase, " previous_known=", previousKnown)
+	var complete bool
 	var failingSince time.Time
 	prefix := rawMIME + "data-" + number + "-"
 	read := &mediaRead{head: job.head, store: s.store}
@@ -804,9 +810,12 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job, previous *rawWindow
 		if err == errDriveScope || isAuthError(err) {
 			return err
 		}
-		if err == nil && complete {
-			driveEvent(ctx, job.key, "data:"+number, "window_verified", " bytes=", len(job.body))
-			return nil
+		if err == nil {
+			if complete {
+				driveEvent(ctx, job.key, "data:"+number, "window_verified", " bytes=", len(job.body))
+				return nil
+			}
+			driveEvent(ctx, job.key, label, "window_stale")
 		}
 		switch {
 		case err == nil && before == 0:
@@ -822,9 +831,6 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job, previous *rawWindow
 			if len(job.prefix) == before && !(errors.Cause(err) == errStalled && read.stalled != nil) {
 				sleepContext(ctx, driveInitialBackoff)
 			}
-		} else if !reportedStale {
-			driveEvent(ctx, job.key, label, "window_stale")
-			reportedStale = true
 		}
 	}
 	return ctx.Err()
