@@ -641,11 +641,24 @@ func (s *rawStream) probeSlot(ctx context.Context, j *rawRead, result chan<- raw
 		}
 		v := s.view.Load()
 		f := v.at(j.slot.Name)
-		if v.gone || v.ended || f.ID != "" && f.ID != j.slot.ID || j.matches(f) {
+		if v.gone || v.ended || f.ID != "" && f.ID != j.slot.ID {
+			return
+		}
+		listed := j.matches(f)
+		if listed && (f.ID != j.slot.ID || f.Description != "heartbeat:"+j.label ||
+			f.Size < 100 || f.Size > 1000 || f.MimeType != rawMediaType(f.Description, f.Size)) {
 			return
 		}
 		if !s.store.cooling() {
-			if p := s.store.peek(ctx, j); p.data != nil {
+			// A listed heartbeat still competes through this existing probe worker
+			// until its ordered job is consumed or the bank closes.
+			if listed {
+				driveEvent(ctx, f.Name, f.Description, "heartbeat_probe_listed")
+			}
+			if p := s.store.peek(ctx, j); p.data != nil && (!listed || p.matches(f) && int64(len(p.data)) == f.Size) {
+				if listed {
+					driveEvent(ctx, f.Name, f.Description, "heartbeat_probe_listed_hit", " bytes=", len(p.data))
+				}
 				sendUntil(ctx, result, p, nil, nil)
 				return
 			}
