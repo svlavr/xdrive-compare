@@ -525,7 +525,7 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 		var input chan []byte
 		inputLimit := int(s.limit.Load())
 		if tuner != nil {
-			inputLimit = tuner.limit(ctx, inputLimit, seq-s.through.Load()-1, s.store.cooling())
+			inputLimit = tuner.limit(ctx, inputLimit, seq-s.through.Load()-1, s.store.recovery.Load() != nil)
 		}
 		if stop != nil && len(buf) < inputLimit {
 			input = s.input
@@ -568,9 +568,9 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 		if unread >= rawReserve {
 			limit = rawMinFile
 		}
-		cooling := tuner != nil && s.store.cooling()
+		recovering := tuner != nil && s.store.recovery.Load() != nil
 		if tuner != nil {
-			limit = tuner.limit(ctx, limit, unread, cooling)
+			limit = tuner.limit(ctx, limit, unread, recovering)
 		}
 		n := min(len(buf), limit)
 		data := buf[:n:n] // Future appends start after this immutable publication.
@@ -579,7 +579,7 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 		slot.publication.Store(p)
 		label := dataTag(seq)
 		var sample *writeTuneWindow
-		if !cooling {
+		if !recovering {
 			sample = tuner.track(ctx, slot.key, label, p.at, limit, n, unread)
 		}
 		driveEvent(ctx, slot.key, label, "scheduled", " bytes=", len(data), " ready_wait=", p.at.Sub(ready), " backlog_bytes=", len(buf), " pending=", s.pending.Add(1)-1, " unread=", unread, " segment_limit=", limit)
@@ -601,7 +601,7 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 			s.markProgress()
 			close(p.done)
 			if sample != nil {
-				tuner.finish(ctx, slot.key, label, sample, limit, p.at, p.ackAt, time.Now())
+				tuner.finish(ctx, slot.key, label, sample, limit, p.at, p.ackAt, time.Now(), s.store.recovery.Load() != nil)
 			}
 			return nil
 		})

@@ -55,30 +55,37 @@ func (t *writeTuner) begin(phase string, size int) {
 	t.window = nil
 }
 
-func (t *writeTuner) limit(ctx context.Context, stock int, unread int64, cooling bool) int {
-	if t == nil || unread < rawReserve {
+func (t *writeTuner) invalidate(ctx context.Context, now time.Time, recovering bool) bool {
+	reason := ""
+	if recovering && (t.window != nil || t.target != rawMinFile || t.phase != "baseline") {
+		reason = "pressure"
+	} else if t.window != nil && now.Sub(t.window.start) > writeTuneDeadline {
+		reason = "expired"
+	}
+	if reason == "" {
+		return false
+	}
+	driveEvent(ctx, "", "", "write_adapt_result", " mode=auto phase=", t.phase,
+		" epoch=", t.epoch, " target=", t.target, " chosen=", rawMinFile, " reason=", reason)
+	t.begin("baseline", rawMinFile)
+	return true
+}
+
+func (t *writeTuner) limit(ctx context.Context, stock int, unread int64, recovering bool) int {
+	if t == nil {
 		return stock
 	}
-	if cooling && t.fixed != 0 {
-		return rawMinFile
-	}
 	if t.fixed != 0 {
+		if recovering || unread < rawReserve {
+			return stock
+		}
 		return t.fixed
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	reason := ""
-	if cooling {
-		if t.window != nil || t.target != rawMinFile || t.phase != "baseline" {
-			reason = "pressure"
-		}
-	} else if t.window != nil && time.Since(t.window.start) > writeTuneDeadline {
-		reason = "expired"
-	}
-	if reason != "" {
-		driveEvent(ctx, "", "", "write_adapt_result", " mode=auto phase=", t.phase,
-			" epoch=", t.epoch, " target=", t.target, " chosen=", rawMinFile, " reason=", reason)
-		t.begin("baseline", rawMinFile)
+	t.invalidate(ctx, time.Now(), recovering)
+	if recovering || unread < rawReserve {
+		return stock
 	}
 	return t.target
 }
@@ -108,13 +115,13 @@ func (t *writeTuner) track(ctx context.Context, slot, label string, at time.Time
 	return w
 }
 
-func (t *writeTuner) finish(ctx context.Context, slot, label string, w *writeTuneWindow, target int, scheduled, ackAt, now time.Time) {
+func (t *writeTuner) finish(ctx context.Context, slot, label string, w *writeTuneWindow, target int, scheduled, ackAt, now time.Time, recovering bool) {
 	if w == nil {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if w != t.window {
+	if w != t.window || t.invalidate(ctx, now, recovering) {
 		return
 	}
 	age := now.Sub(scheduled)
