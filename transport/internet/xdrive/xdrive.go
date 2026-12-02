@@ -323,7 +323,7 @@ func (l *Listener) drop(logCtx context.Context, names []string) {
 			if l.ctx.Err() != nil {
 				return
 			}
-			if err := l.storage.Delete(l.ctx, name); err != nil {
+			if err := l.storage.backend.Delete(l.ctx, name); err != nil {
 				errors.LogDebug(logCtx, "failed to drop ", name, ": ", err)
 				backoff = cleanupRetryDelay + jitter(cleanupRetryDelay)
 			}
