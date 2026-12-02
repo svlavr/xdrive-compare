@@ -1,0 +1,163 @@
+{
+  "source": "7bfc2826b973eaea04a7a66b689088c5d02087e7",
+  "binary_sha256": "4eaccd3f42d17b962839559067de4e15c3a59e602f74ebe8dbf38e795cb76924",
+  "scripts_sha256": {
+    "peer.py": "e17dc288e7df2fed9788eba546bf062e5dc438efb2bfcf5e035a2af2a93c3a74",
+    "origin.py": "c6809aa49fa545b308ec52e95314e09d7a0f39130bba80c049e3fe117047171f",
+    "browser.mjs": "fe1f15952d2cc1b559aee7441a0d14c651525e8a1fa43af4f1affecd419936f3"
+  },
+  "cleanup": {
+    "client": "stopped_and_workspace_removed",
+    "server": "stopped_and_workspace_removed",
+    "drive": "verified_trashed"
+  },
+  "completed": true,
+  "chrome": "Chrome/158.0.8127.91",
+  "phases": [
+    {
+      "phase": "direct",
+      "assets_exact": 8,
+      "document_first_byte_ms": 206.2,
+      "document_wait_ms": 55.0,
+      "asset_wait_median_ms": 61.75,
+      "asset_wait_max_ms": 80.6,
+      "document_to_all_assets_ms": 676.5,
+      "error": null
+    },
+    {
+      "phase": "cold",
+      "assets_exact": 8,
+      "document_first_byte_ms": 13537.4,
+      "document_wait_ms": 4338.7,
+      "asset_wait_median_ms": 4324.2,
+      "asset_wait_max_ms": 5046,
+      "document_to_all_assets_ms": 27796.6,
+      "error": null
+    },
+    {
+      "phase": "warm",
+      "assets_exact": 8,
+      "document_first_byte_ms": 4436.2,
+      "document_wait_ms": 4435.2,
+      "asset_wait_median_ms": 4624.1,
+      "asset_wait_max_ms": 4696.0,
+      "document_to_all_assets_ms": 13478.7,
+      "error": null
+    },
+    {
+      "phase": "idle5",
+      "assets_exact": 8,
+      "document_first_byte_ms": 4557.8,
+      "document_wait_ms": 4556.8,
+      "asset_wait_median_ms": 4537.95,
+      "asset_wait_max_ms": 5041.0,
+      "document_to_all_assets_ms": 14184.5,
+      "error": null
+    },
+    {
+      "phase": "idle30",
+      "assets_exact": 8,
+      "document_first_byte_ms": 4370.4,
+      "document_wait_ms": 4369.5,
+      "asset_wait_median_ms": 5330.35,
+      "asset_wait_max_ms": 5931.4,
+      "document_to_all_assets_ms": 14967.9,
+      "error": null
+    },
+    {
+      "phase": "loaded",
+      "assets_exact": 8,
+      "document_first_byte_ms": 5912.6,
+      "document_wait_ms": 5911.8,
+      "asset_wait_median_ms": 4965.05,
+      "asset_wait_max_ms": 5790.4,
+      "document_to_all_assets_ms": 16579.0,
+      "error": null
+    }
+  ],
+  "bulk": [
+    {
+      "index": 0,
+      "bytes": 16777216,
+      "exact": true,
+      "duration_ms": 20041
+    },
+    {
+      "index": 1,
+      "bytes": 16777216,
+      "exact": true,
+      "duration_ms": 20627
+    }
+  ],
+  "overlap": {
+    "first_to_last_ms": 16661,
+    "advanced_bytes": [
+      16711680,
+      16760832
+    ],
+    "finished_before_page_end": [
+      true,
+      true
+    ]
+  },
+  "clock": {
+    "client": {
+      "lower_ms": -1518.742,
+      "upper_ms": -762.418,
+      "rtt_ms": 756.324
+    },
+    "server": {
+      "lower_ms": -1452.915,
+      "upper_ms": -551.776,
+      "rtt_ms": 901.139
+    }
+  },
+  "drive_error": null,
+  "server_targets": {
+    "loopback": 6,
+    "other": 0
+  },
+  "drive_path_timing": {
+    "head": {
+      "count": 461,
+      "admission_ms_median": 0.021,
+      "lookahead_ms_median": 0.002,
+      "headers_ms_median": 533.045
+    },
+    "lookahead": {
+      "count": 199,
+      "admission_ms_median": 217.747,
+      "lookahead_ms_median": 217.718,
+      "headers_ms_median": 637.948
+    },
+    "head_gap_events": 31,
+    "head_stale_responses": 401
+  },
+  "media_get_starts": {
+    "client": {
+      "media_get_starts": 377,
+      "first_60s": 130,
+      "peak_1s": 10,
+      "peak_60s": 217,
+      "loaded_navigation": 125
+    },
+    "server": {
+      "media_get_starts": 285,
+      "first_60s": 130,
+      "peak_1s": 12,
+      "peak_60s": 133,
+      "loaded_navigation": 35
+    },
+    "both": {
+      "media_get_starts": 662,
+      "first_60s": 260,
+      "peak_1s": 15,
+      "peak_60s": 337,
+      "loaded_navigation": 160
+    }
+  },
+  "drive_snapshot_count": 10,
+  "logged_http_statuses": {
+    "200": 1192
+  }
+}

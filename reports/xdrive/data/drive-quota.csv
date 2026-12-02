@@ -20,3 +20,5 @@ run-082,retry-v3,release,19,0,470850,43,445150,27,43,True,rateLimitExceeded
 run-083,.110,release,,,,,,,,,
 run-084,.110,stress,,,,,,,,,
 run-085,.124,release,9,0,306850,41,300250,36,41,False,rateLimitExceeded
+run-219,.132,chrome-diagnostic,0,0,,14,,,,,
+run-220,.132,chrome-baseline,0,0,,15,,,,,

@@ -2,7 +2,7 @@
 
 [Русская версия](../ru/overview.md)
 
-The archive covers 218 recorded launches, 3,369 request or transfer observations, 408 direct Drive API observations, 48 Go benchmark samples and 950,029 normalized peer trace rows through 2 December 2026. Repeated copies of an observation in a summary remain one observation. The primary evidence is the original run receipt, the application observation or the explicit HTTP response. The run IDs in the [complete ledger](../data/runs.csv) identify each source.
+The archive covers 224 recorded launches, 3,497 request or transfer observations, 408 direct Drive API observations, 38 LIST snapshots, 48 Go benchmark samples and 965,630 normalized peer trace rows through 2 December 2026. Repeated copies of an observation in a summary remain one observation. The primary evidence is the original run receipt, the application observation or the explicit HTTP response. The run IDs in the [complete ledger](../data/runs.csv) identify each source.
 
 [Report index, build reports and data downloads](README.md)
 
@@ -19,6 +19,12 @@ The archive covers 218 recorded launches, 3,369 request or transfer observations
 ## What the archive includes
 
 The latest campaign supplied **64 recorded starts** on two VPS and real Google Drive. **58** reached the application runner. Among them **51** recorded exit zero and **7** did not. **52** receipts contain verified bodies. Exit status and integrity remain separate. The older two-VPS archive adds **95** records, including **21** version/candidate receipts and **74** earlier serialized trial records. The one-host archive contributes **23 live Drive** and **36 fixture** records. Direct API probes and implementation-only views have separate ledgers. Early implementation fixture summaries and Go microbenchmarks are recorded separately from application runs.
+
+## Chrome control for .132
+
+Two Chrome runs were recorded on two VPSs through Google Drive. In the clean control the document started in **13.54 s** cold, **4.44 s** warm, and **5.91 s** during two 16 MiB downloads. All 40 page assets and both downloads verified. [Baseline 132.0](builds/132-0.md)
+
+Both versions completed every normal-page navigation in two paired passes. `.110` reached the load event first in all eight paired navigations. The heavier first page loaded in **24.70–26.36 s** on `.110` and **36.24–36.41 s** on `.132` with nearly identical Chrome transfer volume. [Comparison of .110 and .132](builds/132-0.md#ordinary-web-navigation)
 
 ## Historical `.110` and `.121` on the two VPS
 
