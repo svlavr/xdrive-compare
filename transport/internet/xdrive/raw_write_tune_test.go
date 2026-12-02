@@ -30,7 +30,7 @@ func scoreWriteTuneBlock(t *testing.T, tuner *writeTuner, start time.Time, gap, 
 		if !distinct {
 			ack = start.Add(delay)
 		}
-		tuner.finish(ctx, "slot", "data:0", window, size, at, ack, at.Add(delay))
+		tuner.finish(ctx, "slot", "data:0", window, size, at, ack, at.Add(delay), false)
 	}
 }
 
@@ -88,5 +88,26 @@ func TestWriteTuneStockAndFixedMode(t *testing.T) {
 	}
 	if got := tuner.limit(ctx, rawMinFile, rawReserve, true); got != rawMinFile {
 		t.Fatalf("fixed control overrode quota fallback: %d", got)
+	}
+}
+
+func TestWriteTuneDiscardsLateAndRecoverySamples(t *testing.T) {
+	t.Setenv("XRAY_XDRIVE_ADAPTIVE_WRITE", "auto")
+	ctx := context.Background()
+	for _, recovering := range []bool{false, true} {
+		tuner := optInWriteTuner()
+		scoreWriteTuneBlock(t, tuner, time.Now(), 100*time.Millisecond, time.Second, true)
+		size := tuner.target
+		tuner.wash = 0
+		now := time.Now()
+		start := now.Add(-time.Second)
+		if !recovering {
+			start = now.Add(-writeTuneDeadline - time.Second)
+		}
+		window := tuner.track(ctx, "slot", "data:0", start, size, size, rawReserve)
+		tuner.finish(ctx, "slot", "data:0", window, size, start, now, now, recovering)
+		if tuner.target != rawMinFile || tuner.phase != "baseline" || tuner.window != nil {
+			t.Fatalf("unusable sample retained (recovery %v)", recovering)
+		}
 	}
 }
