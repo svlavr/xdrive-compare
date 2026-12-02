@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"fmt"
 	"io"
 	mathrand "math/rand/v2"
@@ -23,7 +24,10 @@ import (
 )
 
 const (
-	rawProtocol     = "XDRVRAW2"
+	// Experimental marker: stock peers cannot consume inline descriptions.
+	rawProtocol     = "XDRVRAW2I"
+	rawInlineMax    = 14 << 10
+	rawProbeInline  = false
 	rawTick         = 100 * time.Millisecond
 	rawSlots        = 100
 	rawMinFile      = 512 << 10
@@ -166,13 +170,19 @@ func (s *rawStream) poll() {
 			previous := s.view.Load()
 			for name, entry := range entries {
 				f := entry.file
-				if f.Revision == "" || f.Revision == previous.at(name).Revision {
+				prior := previous.at(name)
+				if f.Revision == prior.Revision && f.Description == prior.Description {
 					continue
 				}
 				kind, number, _ := strings.Cut(f.Description, ":")
+				number, encoded, inline := strings.Cut(number, ":")
 				seq, err := strconv.ParseInt(number, 10, 64)
 				if (kind == "data" || kind == "heartbeat") && err == nil && seq >= 0 && name == flatten(rawName(s.session, s.server, int(seq%rawSlots))) {
-					driveEvent(s.ctx, name, f.Description, "listed", " bytes=", f.Size, " list_elapsed=", v.listed.Sub(start))
+					size := f.Size
+					if inline {
+						size = int64(base64.RawStdEncoding.DecodedLen(len(encoded)))
+					}
+					driveEvent(s.ctx, name, kind+":"+number, "listed", " bytes=", size, " list_elapsed=", v.listed.Sub(start))
 				}
 			}
 		}
@@ -400,6 +410,11 @@ func (s *rawStream) write() (err error) {
 		driveEvent(ctx, p.name, p.label, "scheduled", " bytes=", len(data), " ready_wait=", wait,
 			" backlog_bytes=", buf.Len(), " pending=", len(w.pending), " unread=", w.unread, " segment_limit=", limit)
 		covered := func(f driveFile) bool { return f.Description == p.ack }
+		if seq != 0 && len(data) <= rawInlineMax && strings.HasPrefix(meta.Description, "data:") {
+			meta.Description += ":" + base64.RawStdEncoding.EncodeToString(data)
+			data = nil // Metadata-only PATCH; the previous media revision can remain readable.
+			driveEvent(ctx, p.name, p.label, "inline_write")
+		}
 		publish := func(id string) (string, error) {
 			id, err := s.store.commitFile(traceDrive(ctx, p.name, p.label, "upload"), id, meta, data, covered)
 			driveEvent(ctx, p.name, p.label, "upload_done", " elapsed=", time.Since(p.sent), " ok=", err == nil)
@@ -471,8 +486,24 @@ func rawMediaType(description string, size int64) string {
 	return rawMIME + strings.Replace(description, ":", "-", 1) + "-" + strconv.FormatInt(size, 10)
 }
 
+func readInline(description, label string) ([]byte, error) {
+	encoded, ok := strings.CutPrefix(description, "data:"+label+":")
+	if !ok {
+		return nil, nil
+	}
+	if label == "0" || len(encoded) == 0 || len(encoded) > base64.RawStdEncoding.EncodedLen(rawInlineMax) {
+		return nil, errDriveScope
+	}
+	b, err := base64.RawStdEncoding.Strict().DecodeString(encoded)
+	if err != nil || len(b) == 0 || base64.RawStdEncoding.EncodeToString(b) != encoded {
+		return nil, errDriveScope
+	}
+	return b, nil
+}
+
 func (j *rawRead) matches(f driveFile) bool {
-	return f.Revision != "" && (f.Description == "data:"+j.label || f.Description == "heartbeat:"+j.label)
+	return strings.HasPrefix(f.Description, "data:"+j.label+":") ||
+		f.Revision != "" && (f.Description == "data:"+j.label || f.Description == "heartbeat:"+j.label)
 }
 
 // Every known slot can wait for its own revision, even across a hole in the listing.
@@ -492,6 +523,14 @@ func (s *rawStream) readRevision(ctx context.Context, j *rawRead) error {
 			f = j.slot // Includes the revision obtained by listener discovery.
 		}
 		if j.matches(f) {
+			if data, err := readInline(f.Description, j.label); err != nil {
+				return err
+			} else if data != nil {
+				j.revision = f
+				j.revision.Description = "data:" + j.label
+				driveEvent(ctx, f.Name, j.revision.Description, "inline_list", " bytes=", len(data))
+				return sendUntil(ctx, j.data, data, nil, nil)
+			}
 			if f.Description == "heartbeat:"+j.label && (f.Size < 100 || f.Size > 1000) {
 				return errDriveScope
 			}
@@ -524,11 +563,15 @@ func (s *rawStream) readRevision(ctx context.Context, j *rawRead) error {
 
 type rawPrefix struct {
 	description string
+	inline      string // The complete metadata publication when no media body was read.
 	size        int64
 	data        []byte
 }
 
 func (p *rawPrefix) matches(f driveFile) bool {
+	if p.inline != "" {
+		return f.Description == p.inline
+	}
 	return f.Description == p.description && f.Size == p.size && f.MimeType == rawMediaType(f.Description, f.Size)
 }
 
@@ -603,8 +646,38 @@ func (s *rawStream) probeSlot(ctx context.Context, j *rawRead, result chan<- raw
 		}
 		if !s.store.cooling() {
 			if p := s.store.peek(ctx, j); p.data != nil {
-				result <- p
+				sendUntil(ctx, result, p, nil, nil)
 				return
+			}
+		}
+		if waitContext(ctx, tick.C) != nil {
+			return
+		}
+	}
+}
+
+// Only the current ordered head adds a metadata probe alongside its stock media probe.
+func (s *rawStream) probeInline(ctx context.Context, j *rawRead, result chan<- rawPrefix) {
+	if waitContext(ctx, j.head) != nil {
+		return
+	}
+	tick := time.NewTicker(rawTick)
+	defer tick.Stop()
+	client := traceDrive(ctx, j.slot.Name, "seq:"+j.label, "inline_metadata")
+	for ctx.Err() == nil {
+		v := s.view.Load()
+		f := v.at(j.slot.Name)
+		if v.gone || v.ended || f.ID != "" && f.ID != j.slot.ID || j.matches(f) {
+			return
+		}
+		if !s.store.cooling() {
+			f, err := s.store.readFile(client, j.slot.ID, "id,name,parents,trashed,description")
+			if err == nil && f.ID == j.slot.ID && f.Name == j.slot.Name && !f.Trashed && slices.Contains(f.Parents, s.store.folder) {
+				if data, err := readInline(f.Description, j.label); err == nil && data != nil {
+					p := rawPrefix{description: "data:" + j.label, inline: f.Description, size: int64(len(data)), data: data}
+					sendUntil(ctx, result, p, nil, nil)
+					return
+				}
 			}
 		}
 		if waitContext(ctx, tick.C) != nil {
@@ -652,7 +725,11 @@ func (s *rawStream) deliver(ctx context.Context, j *rawRead) (string, error) {
 			if int64(skip) < p.size {
 				j.prefix.Store(&prefix)
 			}
-			driveEvent(ctx, j.slot.Name, p.description, "direct_hit", " bytes=", skip, " total=", p.size)
+			stage := "direct_hit"
+			if p.inline != "" {
+				stage = "inline_hit"
+			}
+			driveEvent(ctx, j.slot.Name, p.description, stage, " bytes=", skip, " total=", p.size)
 			if err := output(p.description, p.data); err != nil || int64(skip) == p.size {
 				return p.description, err
 			}
@@ -744,6 +821,9 @@ func (s *rawStream) read(first *driveFile) {
 					if direct && !j.matches(f) {
 						result := make(chan rawPrefix, 1)
 						j.direct = result
+						if rawProbeInline {
+							reads.Go(func() { s.probeInline(jobCtx, j, result) })
+						}
 						reads.Go(func() {
 							if after == nil || waitContext(jobCtx, after) == nil {
 								s.probeSlot(jobCtx, j, result, budget.C)
@@ -793,6 +873,12 @@ func (s *rawStream) read(first *driveFile) {
 					return s.view.Load().gone
 				}
 				kind, label, _ := strings.Cut(f.Description, ":")
+				if number, _, inline := strings.Cut(label, ":"); inline {
+					if data, err := readInline(f.Description, number); kind != "data" || data == nil || err != nil {
+						return false
+					}
+					label = number
+				}
 				n, err := strconv.ParseInt(label, 10, 64)
 				return (kind == "data" || kind == "heartbeat" || kind == "read") && err == nil && n > j.seq && (n-j.seq)%rawSlots == 0
 			}
