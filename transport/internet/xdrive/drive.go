@@ -718,6 +718,7 @@ type driveFile struct {
 	Revision     string            `json:"headRevisionId,omitempty"`
 	Properties   map[string]string `json:"properties,omitempty"`
 	modifiedAge  time.Duration     // Age at the server's LIST observation, zero if unavailable.
+	slotName     string            // Expected raw slot identity on ambiguous readback; never sent to Drive.
 	session      string            // Session ID derived from the folder-scoped name.
 	created      time.Time         // Discovery time on the local clock, adjusted by Drive's Date.
 }
@@ -782,9 +783,9 @@ func (s *driveStorage) confirmFileMutation(ctx context.Context, id string, f dri
 			return "", err
 		}
 		verify, cancel := context.WithTimeout(ctx, left)
-		stored, e := s.metadata(verify, id, f.Name)
+		stored, e := s.metadata(verify, id, cmp.Or(f.slotName, f.Name))
 		cancel()
-		if e == nil && !stored.Trashed && stored.ID != "" && (f.Description != "" && stored.Description == f.Description || covered(stored)) {
+		if e == nil && !stored.Trashed && stored.ID != "" && covered(stored) {
 			return stored.ID, nil // metadata checked the requested ID or exact scoped name.
 		}
 		if isAuthError(e) || e == errDriveScope {
@@ -854,7 +855,7 @@ func (s *driveStorage) commitReservedSetup(ctx context.Context, target, contentT
 		return "", lastError
 	}
 	if stored.ID != file.ID || stored.Name != file.Name || stored.Trashed || len(stored.Parents) != 1 ||
-		stored.Parents[0] != s.folder || stored.Size < 0 || stored.MimeType != rawMediaType(stored.Description, stored.Size) ||
+		stored.Parents[0] != s.folder || !stored.validRawFrame() ||
 		(stored.Description != file.Description && !covered(stored)) {
 		return "", errDriveScope
 	}
@@ -1026,8 +1027,8 @@ func (s *driveStorage) commitResumableUpdate(ctx context.Context, id, mediaType 
 func (s *driveStorage) metadata(ctx context.Context, id, name string) (driveFile, error) {
 	if id != "" {
 		var f driveFile
-		err := s.getJSON(ctx, filesURL+"/"+url.PathEscape(id)+"?fields=id,name,description,trashed,properties&supportsAllDrives=true", 64<<10, &f, nil)
-		if err == nil && f.ID != id {
+		err := s.getJSON(ctx, filesURL+"/"+url.PathEscape(id)+"?fields=id,name,description,trashed,properties,parents,mimeType,size&supportsAllDrives=true", 64<<10, &f, nil)
+		if err == nil && (f.ID != id || name != "" && f.Name != name || !f.Trashed && (len(f.Parents) != 1 || f.Parents[0] != s.folder)) {
 			return driveFile{}, errDriveScope
 		}
 		return f, err
@@ -1070,14 +1071,14 @@ func (s *driveStorage) lookup(ctx context.Context, path string, measureAge bool)
 		fields += ",description,properties"
 	}
 	debugList := hasLeaf && log.GetSeverity() >= log.Severity_Debug
-	if discovery || measureAge || debugList {
-		fields += ",size"
+	if discovery || hasLeaf || measureAge {
+		fields += ",size,parents"
 	}
 	if debugList {
 		fields += ",headRevisionId"
 	}
 	if measureAge {
-		fields += ",modifiedTime,parents"
+		fields += ",modifiedTime"
 	}
 	if discovery {
 		query += " and properties has { key='xdriveBank' and value='" + rawProtocol + "' }"

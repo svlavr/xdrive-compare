@@ -8,6 +8,7 @@ import (
 	"io"
 	mathrand "math/rand/v2"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -24,7 +25,9 @@ import (
 )
 
 const (
-	rawProtocol      = "XDRVRAW3W"
+	rawProtocol      = "XDRVRAW3Q"
+	shortMax         = 512
+	shortDelay       = 5 * time.Millisecond
 	rawSetupDone     = "xdriveSetupDone"
 	rawTick          = 100 * time.Millisecond
 	rawListInterval  = 500 * time.Millisecond
@@ -85,6 +88,7 @@ type rawSlot struct {
 
 // A slot becomes reusable only when the upload returned and LIST saw its exact receipt.
 type publication struct {
+	size      int64
 	seq       int64
 	at        time.Time
 	ack, done chan struct{}
@@ -146,7 +150,20 @@ func (files driveFiles) at(name string) driveFile {
 	return *cmp.Or(files[name], new(driveFile))
 }
 
+var shortSessionID atomic.Uint64
+
+func shortVariant() string {
+	switch v := os.Getenv("XRAY_XDRIVE_SHORT_VARIANT"); v {
+	case "early", "receipt", "joint":
+		return v
+	default:
+		return "stock"
+	}
+}
+
 type rawStream struct {
+	short   string
+	shortID uint64
 	*Conn
 	*rawBank
 	store                         *driveStorage
@@ -166,7 +183,7 @@ type rawStream struct {
 func newRawStream(ctx context.Context, store *driveStorage, ttl time.Duration, session string, discovery driveFiles, release func()) *rawStream {
 	c := baseConn(ctx, release)
 	s := &rawStream{
-		Conn: c, rawBank: newRawBank(session), store: store, sessionTTL: ttl, session: session, local: clientBank,
+		short: shortVariant(), shortID: shortSessionID.Add(1), Conn: c, rawBank: newRawBank(session), store: store, sessionTTL: ttl, session: session, local: clientBank,
 		inputStop: done.New(), lock: make(chan struct{}, 1),
 		input: make(chan []byte), output: make(chan []byte, 2), writeDone: make(chan struct{}), readDone: make(chan struct{}), pollDone: make(chan struct{}),
 	}
@@ -299,7 +316,7 @@ func (b *rawBank) ids(files driveFiles, folder string, minAge time.Duration) map
 		}
 		if f == nil || f.modifiedAge < minAge || ids[f.ID] || f.Name != slot.key || f.Trashed || !driveIDPattern.MatchString(f.ID) ||
 			len(f.Parents) != 1 || f.Parents[0] != folder ||
-			f.Size <= 0 || f.Size > rawMaxFile || f.MimeType != rawMediaType(f.Description, f.Size) {
+			!f.validRawFrame() {
 			return nil
 		}
 		seq, ok := f.generation()
@@ -346,14 +363,24 @@ func padding() []byte {
 	return b
 }
 
-// All media changes use the same multipart mutation. A negative receipt creates
-// padding; the only other create is the client's first data publication.
+// A receipt is scheduled only by the ordered reader after this exact DATA
+// finishes. A metadata receipt leaves that same typed media body in place.
 func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string, data []byte, reservedID string) error {
 	label := dataTag(seq)
-	f := driveFile{Description: label}
+	f := driveFile{Description: label, slotName: slot.key}
+	expectedSize := int64(len(data))
+	metaACK := op == "receipt" && (s.short == "receipt" || s.short == "joint")
 	var gone func() bool
 	if op != "upload" {
-		f.Description, data = receipt(seq), padding()
+		f.Description = receipt(seq)
+		if metaACK {
+			if seq < 0 || expectedSize <= 0 || expectedSize > rawMaxFile || slot.known() == "" {
+				return errDriveScope
+			}
+			data = nil
+		} else {
+			data = padding()
+		}
 	}
 	switch op {
 	case "setup":
@@ -369,6 +396,19 @@ func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string
 		}
 	}
 	covered := func(stored driveFile) bool {
+		if !stored.validRawFrame() || stored.Name != slot.key || len(stored.Parents) != 1 || stored.Parents[0] != s.store.folder {
+			return false
+		}
+		if stored.Description == f.Description {
+			switch {
+			case metaACK:
+				return stored.Size == expectedSize && stored.MimeType == rawMediaType(dataTag(seq), expectedSize)
+			case op == "upload":
+				return stored.Size == expectedSize
+			default:
+				return true
+			}
+		}
 		n, ok := stored.generation()
 		switch op {
 		case "setup":
@@ -376,7 +416,7 @@ func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string
 		case "receipt":
 			return ok && n > seq && n%rawSlots == seq%rawSlots
 		default:
-			return stored.Description == receipt(seq)
+			return stored.exactReceipt(seq, expectedSize)
 		}
 	}
 	id, err := s.store.commitFile(traceDrive(ctx, slot.key, label, op), slot.known(), f, data, gone, covered)
@@ -450,6 +490,13 @@ func (s *rawStream) observeSlots(files driveFiles, width int, start time.Time) (
 			driveEvent(s.ctx, slot.key, f.Description, "listed", " bytes=", f.Size, " list_elapsed=", listed.Sub(start))
 		}
 		if !start.IsZero() && p != nil && !isClosedChan(p.ack) && f.Description == receipt(p.seq) {
+			if slot.known() == "" {
+				continue
+			}
+			if slot.known() != f.ID || f.Name != slot.key || f.Trashed || len(f.Parents) != 1 || f.Parents[0] != s.store.folder ||
+				!f.exactReceipt(p.seq, p.size) {
+				return false, errDriveScope
+			}
 			delay := listed.Sub(p.at)
 			lag = max(lag, delay)
 			s.through.Store(max(s.through.Load(), p.seq))
@@ -506,6 +553,16 @@ func (s *rawStream) awaitPublishFrontier(ctx context.Context, seq int64, ready t
 	return err
 }
 
+func (s *rawStream) shortEligible(seq int64, size int) bool {
+	return (s.short == "early" || s.short == "joint") && seq > 0 && size > 0 && size <= shortMax &&
+		s.pending.Load() == 0 && s.through.Load() == seq-1 && s.slot(s.local, seq).known() != "" && s.store.recovery.Load() == nil
+}
+func (s *rawStream) shortRole() string {
+	if s.local == serverBank {
+		return "server"
+	}
+	return "client"
+}
 func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 	ready := time.Now()
 	g, ctx := errgroup.WithContext(s.ctx)
@@ -517,12 +574,21 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 		err = cmp.Or(g.Wait(), err)
 	}()
 	var seq int64
+	var timer *time.Timer
+	var early <-chan time.Time
+	var armed bool
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	stop := s.inputStop.Wait()
 	for stop != nil || len(buf) != 0 {
 		var input chan []byte
 		if stop != nil && len(buf) < int(s.limit.Load()) {
 			input = s.input
 		}
+		path := "tick"
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
@@ -530,14 +596,49 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 			if len(buf) == 0 {
 				ready = time.Now()
 				buf = b // writeUntil already took ownership of this chunk.
+				if s.shortEligible(seq, len(buf)) {
+					if timer == nil {
+						timer = time.NewTimer(shortDelay)
+					} else {
+						timer.Reset(shortDelay)
+					}
+					early, armed = timer.C, true
+				}
 			} else {
 				buf = append(buf, b...)
+				if early != nil && len(buf) > shortMax {
+					timer.Stop()
+					early = nil
+				}
 			}
 			continue
+		case <-early:
+			early = nil
+			// Include a handoff already waiting at the timer boundary.
+			select {
+			case b := <-input:
+				buf = append(buf, b...)
+			default:
+			}
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			if isClosedChan(stop) || !s.shortEligible(seq, len(buf)) {
+				continue
+			}
+			path = "early"
 		case <-stop:
 			stop = nil
+			if early != nil {
+				timer.Stop()
+				early = nil
+			}
 			continue
 		case <-tick:
+			if early != nil {
+				timer.Stop()
+				early = nil
+			}
 		}
 		if s.view.Load().gone {
 			return io.ErrClosedPipe
@@ -564,10 +665,16 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 		n := min(len(buf), limit)
 		data := buf[:n:n] // Future appends start after this immutable publication.
 		buf = buf[n:]
-		p := &publication{seq: seq, at: time.Now(), ack: make(chan struct{}), done: make(chan struct{})}
+		p := &publication{size: int64(n), seq: seq, at: time.Now(), ack: make(chan struct{}), done: make(chan struct{})}
 		slot.publication.Store(p)
 		label := dataTag(seq)
-		driveEvent(ctx, slot.key, label, "scheduled", " bytes=", len(data), " ready_wait=", p.at.Sub(ready), " backlog_bytes=", len(buf), " pending=", s.pending.Add(1)-1, " unread=", unread, " segment_limit=", limit)
+		pending := s.pending.Add(1) - 1
+		if n <= shortMax || armed {
+			driveEvent(ctx, "-", "-", "short_flush", " role=", s.shortRole(), " mode=", s.short, " sid=", s.shortID, " seq=", seq,
+				" bytes=", n, " path=", path, " armed=", armed, " pending=", pending, " unread=", unread, " wait_us=", p.at.Sub(ready).Microseconds())
+		}
+		armed = false
+		driveEvent(ctx, slot.key, label, "scheduled", " bytes=", len(data), " ready_wait=", p.at.Sub(ready), " backlog_bytes=", len(buf), " pending=", pending, " unread=", unread, " segment_limit=", limit)
 		g.Go(func() error {
 			defer s.pending.Add(-1)
 			if p.seq != 0 || s.local == serverBank {
@@ -618,6 +725,22 @@ func rawMediaType(description string, size int64) string {
 	return rawMIME + strings.Replace(description, ":", "-", 1) + "-" + strconv.FormatInt(size, 10)
 }
 
+func (f *driveFile) validRawFrame() bool {
+	n, ok := f.generation()
+	if !ok || f.Size <= 0 || f.Size > rawMaxFile {
+		return false
+	}
+	if f.Description == receipt(n) {
+		if f.MimeType == rawMediaType(f.Description, f.Size) {
+			return f.Size >= 100 && f.Size <= 1000
+		}
+		return n >= 0 && f.MimeType == rawMediaType(dataTag(n), f.Size)
+	}
+	return n >= 0 && f.MimeType == rawMediaType(f.Description, f.Size)
+}
+func (f *driveFile) exactReceipt(n, size int64) bool {
+	return f.Description == receipt(n) && f.validRawFrame() && (f.MimeType == rawMediaType(f.Description, f.Size) || f.Size == size)
+}
 func (f *driveFile) generation() (int64, bool) {
 	kind, number, _ := strings.Cut(f.Description, ":")
 	seq, err := strconv.ParseInt(number, 10, 64)
@@ -704,7 +827,13 @@ func (s *rawStream) readWindow(ctx context.Context) {
 			label := dataTag(seq)
 			started := time.Now()
 			driveEvent(s.ctx, job.key, label, "receipt_start")
-			err := s.put(s.ctx, job.rawSlot, seq, "receipt", nil, "")
+			err := s.put(s.ctx, job.rawSlot, seq, "receipt", job.body, "")
+			kind := "multipart"
+			if s.short == "joint" || s.short == "receipt" {
+				kind = "metadata"
+			}
+			driveEvent(s.ctx, "-", "-", "short_ack", " role=", s.shortRole(), " mode=", s.short, " sid=", s.shortID, " seq=", seq,
+				" bytes=", len(job.body), " kind=", kind, " elapsed_ms=", time.Since(started).Milliseconds(), " ok=", err == nil)
 			driveEvent(s.ctx, job.key, label, "receipt_done", " elapsed=", time.Since(started), " ok=", err == nil)
 			s.failOn(err)
 			return err
