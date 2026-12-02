@@ -477,26 +477,58 @@ func (s *rawStream) readPublication(ctx context.Context, j *rawRead, key, label 
 		if offset == f.Size {
 			return nil
 		}
-		s.wake.Signal()
-		for {
-			v := s.view.Load()
-			current := v.at(key)
-			if current.Description == label {
-				if current.ID != f.ID || current.Size != f.Size || current.MimeType != rawMIME+label {
-					return errDriveScope
-				}
-				f = current
-				break
-			}
-			if v.gone || s.server && v.state == rawClosed {
-				return io.ErrUnexpectedEOF
-			}
-			if err := waitContext(ctx, v.changed); err != nil {
-				return err
-			}
+		var err error
+		f, err = s.waitPublicationRevision(ctx, f, key, label)
+		if err != nil {
+			return err
 		}
 	}
 	return s.store.readRaw(ctx, f, offset, j.head, func(b []byte) error { return sendUntil(ctx, j.data, b, nil, nil) })
+}
+
+func (s *rawStream) waitPublicationRevision(ctx context.Context, original driveFile, key, label string) (driveFile, error) {
+	// Experiment: give LIST a head start, then try a single known-ID metadata lookup.
+	ctx, cancel := context.WithTimeoutCause(ctx, 5*time.Second, errors.New("timed out waiting for Drive revision after prefix"))
+	defer cancel()
+	timer := time.NewTimer(650 * time.Millisecond)
+	defer timer.Stop()
+	lookup := timer.C
+	s.wake.Signal()
+	for {
+		v := s.view.Load()
+		current := v.at(key)
+		if current.Description != label {
+			if v.gone || s.server && v.state == rawClosed {
+				return driveFile{}, io.ErrUnexpectedEOF
+			}
+			select {
+			case <-ctx.Done():
+				return driveFile{}, context.Cause(ctx)
+			case <-v.changed:
+				continue
+			case <-lookup:
+				lookup = nil
+				getCtx, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
+				var err error
+				current, err = s.store.readFile(getCtx, original.ID, "id,name,description,mimeType,size,headRevisionId,trashed,parents")
+				stop()
+				if isAuthError(err) {
+					return driveFile{}, err
+				}
+				if err != nil || current.Description != label {
+					continue
+				}
+				if !slices.Contains(current.Parents, s.store.folder) {
+					return driveFile{}, errDriveScope
+				}
+			}
+		}
+		if current.ID != original.ID || current.Name != key || current.Size != original.Size ||
+			current.MimeType != rawMIME+label || current.Trashed || !driveIDPattern.MatchString(current.Revision) {
+			return driveFile{}, errDriveScope
+		}
+		return current, nil
+	}
 }
 
 // A hit identifies the publication and its total size on the same response as the bytes.
