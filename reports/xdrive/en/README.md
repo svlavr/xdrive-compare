@@ -4,7 +4,7 @@
 
 [Русская версия](../ru/README.md)
 
-This archive covers author versions `.110` through `.129`, including local fixtures and live Drive runs. The synchronized author `.132` source remains the current baseline. This archive has no `.132` test of its own.
+This archive covers author versions `.110` through `.129`, including local fixtures and live Drive runs. The synchronized author `.132` source has a separate [Chrome baseline](../browser/132-20261202/summary-en.md) with Xray timings and Drive API snapshots.
 
 The public data contains **218 runs**. The ledger retains startup diagnoses, partial transfers and controls. The tested variants are documented in **49** draft PRs in this fork, plus **2** previously merged author PRs and a setup-only report.
 
