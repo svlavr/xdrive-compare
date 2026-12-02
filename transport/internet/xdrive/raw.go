@@ -8,6 +8,7 @@ import (
 	"io"
 	mathrand "math/rand/v2"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -691,6 +692,51 @@ func (s *rawStream) readPublications(ctx context.Context) {
 	}
 }
 
+var rawLookaheadMode = func() string {
+	switch mode := os.Getenv("XRAY_XDRIVE_LAB_LOOKAHEAD"); mode {
+	case "shadow", "active", "fixed2":
+		return mode
+	default:
+		return ""
+	}
+}()
+
+type rawLookahead struct {
+	view     *rawView
+	progress int64 // Sampled only on the first scheduler pass for a new view.
+	sparse   int   // Consecutive fresh intervals with at most one new sequence.
+}
+
+func (p *rawLookahead) sample(view *rawView, progress int64) {
+	if view == p.view {
+		return
+	}
+	if p.view == nil || progress-p.progress >= 2 {
+		p.sparse = 0
+	} else {
+		p.sparse = min(2, p.sparse+1)
+	}
+	p.progress = progress
+	p.view = view
+}
+
+func (p *rawLookahead) cap(mode string) int64 {
+	if mode == "fixed2" || p.sparse == 2 {
+		return 2
+	}
+	return rawInitialSlots
+}
+
+func rawReadBatch(batch int, seq, progress, lookahead int64) int {
+	return int(max(0, min(int64(batch), progress+lookahead-seq+1)))
+}
+
+func (s *rawStream) setupListed(view *rawView) bool {
+	anchor := s.slot(clientBank, 0)
+	f := view.files[anchor.key]
+	return f != nil && f.ID != "" && f.ID == anchor.known() && f.Properties[rawSetupDone] == "1"
+}
+
 // Starts are clocked independently of delivery. Only setup and recovery catch
 // up in a batch; a pending GET keeps its own sequence through retries.
 func (s *rawStream) scheduleReads(ctx context.Context, w *receiveWindow, jobs chan<- *rawWindowJob) {
@@ -704,6 +750,10 @@ func (s *rawStream) scheduleReads(ctx context.Context, w *receiveWindow, jobs ch
 	var seq int64
 	var lastView *rawView
 	lastProgress := int64(-1)
+	var policy rawLookahead
+	mode := rawLookaheadMode
+	setup := false
+	lastHeld := int64(-1)
 	unchanged := 0
 	const pauseAfterLists = 3
 	for ctx.Err() == nil {
@@ -729,21 +779,61 @@ func (s *rawStream) scheduleReads(ctx context.Context, w *receiveWindow, jobs ch
 		}
 		paused := w.paused != nil
 		w.Unlock()
-		lastView = view
 		// Keep room for ready data instead of filling the window with reads of
 		// unpublished slots. During a pause leave only the direct read eligible.
-		last := progress + rawInitialSlots
+		stock := int64(rawInitialSlots)
 		if paused {
-			last = progress + 1
+			stock = 1
 		}
-		batch = int(max(0, min(int64(batch), last-seq+1)))
+		batch = rawReadBatch(batch, seq, progress, stock)
+		burst := batch > 1
 		if stage != "" {
 			driveEvent(ctx, s.slot(s.local.peer(), seq).key, "seq:"+strconv.FormatInt(seq, 10), stage, " visible=", progress, " queued=", len(jobs), " batch=", batch)
 		}
+		if mode != "" && !setup {
+			setup = s.setupListed(view)
+		}
+		if setup && s.store.recovery.Load() != nil {
+			// The profile keeps its recovery turns during paced post-cooldown.
+			// Restart sampling on the first healthy pass, using its current view.
+			policy = rawLookahead{}
+		} else if setup {
+			first := policy.view == nil
+			previous := policy.cap(mode)
+			policy.sample(view, progress)
+			current := policy.cap(mode)
+			planned := min(stock, current)
+			if burst || stage == "read_rephase" {
+				planned = stock
+			}
+			applied := planned
+			if mode == "shadow" {
+				applied = stock
+			}
+			stockBatch := batch
+			plannedBatch := rawReadBatch(stockBatch, seq, progress, planned)
+			batch = rawReadBatch(stockBatch, seq, progress, applied)
+			queued := len(jobs)
+			trace := func(stage string, position int64) {
+				driveEvent(ctx, s.slot(s.local.peer(), position).key, "seq:"+strconv.FormatInt(position, 10), stage,
+					" mode=", mode, " progress=", progress, " depth=", position-progress,
+					" stock=", stock, " planned=", planned, " applied=", applied, " adaptive=", current, " queued=", queued,
+					" stock_batch=", stockBatch, " planned_batch=", plannedBatch, " applied_batch=", batch)
+			}
+			if first || previous != current {
+				trace("lookahead_policy", seq)
+			}
+			if plannedBatch < min(stockBatch, cap(jobs)-queued) {
+				if held := seq + int64(plannedBatch); held > lastHeld {
+					trace("lookahead_hold", held)
+					lastHeld = held
+				}
+			}
+		}
+		lastView = view
 		for i := 0; i < batch && len(jobs) < cap(jobs); i++ {
 			j := &rawWindowJob{seq: seq, rawSlot: s.slot(s.local.peer(), seq), receiveWindow: w, head: make(chan struct{})}
 			jobs <- j // Only this scheduler sends; delivery can only free capacity.
-			burst := batch > 1
 			reads.Go(func() {
 				err := s.readWindowSlot(ctx, j, burst)
 				w.Lock()
