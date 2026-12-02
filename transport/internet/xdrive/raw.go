@@ -407,23 +407,14 @@ func (s *rawStream) read() {
 				if v.gone || s.server && v.state == rawClosed {
 					return
 				}
-				var early []byte
-				if f.ID != "" && f.Description != label && time.Now().UnixNano() < s.active.Load() && !s.store.cooling() {
-					start := time.Now()
-					early, f.Size = s.store.peek(ctx, f.ID, label)
-					if len(early) == 0 {
-						sleepContext(ctx, 350*time.Millisecond-time.Since(start))
-						continue
-					}
-				}
-				if f.ID != "" && (f.Description == label || len(early) > 0) {
+				if f.ID != "" && f.Description == label {
 					j := &rawRead{file: f, seq: n, data: make(chan []byte, rawMaxFile/rawChunk+1), head: make(chan struct{})}
 					if sendUntil(ctx, jobs, j, nil, nil) != nil {
 						return
 					}
 					reads.Go(func() {
 						defer close(j.data)
-						j.err = s.readPublication(ctx, j, key, label, early)
+						j.err = s.readPublication(ctx, j, key, label, nil)
 					})
 					break
 				}
