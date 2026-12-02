@@ -407,23 +407,44 @@ func (s *rawStream) read() {
 				if v.gone || s.server && v.state == rawClosed {
 					return
 				}
-				var early []byte
 				if f.ID != "" && f.Description != label && time.Now().UnixNano() < s.active.Load() && !s.store.cooling() {
 					start := time.Now()
-					early, f.Size = s.store.peek(ctx, f.ID, label)
-					if len(early) == 0 {
-						sleepContext(ctx, 350*time.Millisecond-time.Since(start))
-						continue
+					j := &rawRead{file: f, seq: n, data: make(chan []byte, rawMaxFile/rawChunk+1), head: make(chan struct{})}
+					ready := make(chan bool, 1)
+					reads.Go(func() {
+						defer close(j.data)
+						accepted := false
+						j.file.Size, j.err = s.store.readDirect(ctx, f.ID, label, j.head, func(b []byte) error {
+							if err := sendUntil(ctx, j.data, b, nil, nil); err != nil {
+								return err
+							}
+							if !accepted {
+								accepted = true
+								ready <- true
+							}
+							return nil
+						})
+						if !accepted {
+							ready <- false
+						}
+					})
+					if <-ready {
+						if sendUntil(ctx, jobs, j, nil, nil) != nil {
+							return
+						}
+						break
 					}
+					sleepContext(ctx, 350*time.Millisecond-time.Since(start))
+					continue
 				}
-				if f.ID != "" && (f.Description == label || len(early) > 0) {
+				if f.ID != "" && f.Description == label {
 					j := &rawRead{file: f, seq: n, data: make(chan []byte, rawMaxFile/rawChunk+1), head: make(chan struct{})}
 					if sendUntil(ctx, jobs, j, nil, nil) != nil {
 						return
 					}
 					reads.Go(func() {
 						defer close(j.data)
-						j.err = s.readPublication(ctx, j, key, label, early)
+						j.err = s.store.readRaw(ctx, f, 0, j.head, func(b []byte) error { return sendUntil(ctx, j.data, b, nil, nil) })
 					})
 					break
 				}
@@ -469,76 +490,91 @@ func (s *rawStream) read() {
 	}
 }
 
-func (s *rawStream) readPublication(ctx context.Context, j *rawRead, key, label string, prefix []byte) error {
-	f := j.file
-	offset := int64(len(prefix))
-	if offset > 0 {
-		j.data <- prefix // The ordered reader can deliver this while metadata catches up.
-		if offset == f.Size {
-			return nil
-		}
-		s.wake.Signal()
-		for {
-			v := s.view.Load()
-			current := v.at(key)
-			if current.Description == label {
-				if current.ID != f.ID || current.Size != f.Size || current.MimeType != rawMIME+label {
-					return errDriveScope
-				}
-				f = current
-				break
-			}
-			if v.gone || s.server && v.state == rawClosed {
-				return io.ErrUnexpectedEOF
-			}
-			if err := waitContext(ctx, v.changed); err != nil {
-				return err
-			}
-		}
-	}
-	return s.store.readRaw(ctx, f, offset, j.head, func(b []byte) error { return sendUntil(ctx, j.data, b, nil, nil) })
-}
-
-// A hit identifies the publication and its total size on the same response as the bytes.
-func (s *driveStorage) peek(ctx context.Context, id, label string) (data []byte, total int64) {
+// readDirect accepts only an exact generation and size from the same response as the body.
+func (s *driveStorage) readDirect(ctx context.Context, id, label string, head <-chan struct{}, emit func([]byte) error) (size int64, err error) {
 	if !driveIDPattern.MatchString(id) {
-		return nil, 0
+		return 0, errDriveScope
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	r := mediaRead{size: rawPeekLimit, byteRange: "bytes=0-65535", consume: func(resp *http.Response) error {
-		if resp.Header.Get("Content-Type") != rawMIME+label {
+	target := filesURL + "/" + id + "?alt=media&supportsAllDrives=true"
+	ctx = context.WithValue(ctx, mediaHeadKey{}, head)
+	ctx = context.WithValue(ctx, spanRescueKey{}, func() bool { return isClosedChan(head) && !s.cooling() })
+	var pos int64
+	read := mediaRead{size: rawMaxFile}
+	for attempt := 1; ; attempt++ {
+		start := pos
+		read.size = rawMaxFile
+		if size != 0 {
+			read.size = int(size - start)
+		}
+		read.byteRange = fmt.Sprintf("bytes=%d-", start)
+		requestCtx, cancel := context.WithCancel(ctx)
+		var first *time.Timer
+		if start == 0 {
+			first = time.AfterFunc(2*time.Second, cancel)
+		}
+		read.consume = func(resp *http.Response) error {
+			if resp.Header.Get("Content-Type") != rawMIME+label {
+				return errDriveScope
+			}
+			span := resp.Header.Get("Content-Range")
+			total := resp.ContentLength
+			switch resp.StatusCode {
+			case http.StatusPartialContent:
+				_, declared, _ := strings.Cut(span, "/")
+				total, _ = strconv.ParseInt(declared, 10, 64)
+				if span != fmt.Sprintf("bytes %d-%d/%d", start, total-1, total) ||
+					resp.ContentLength >= 0 && resp.ContentLength != total-start {
+					return errDriveRange
+				}
+			case http.StatusOK:
+				if span != "" {
+					return errDriveRange
+				}
+			default:
+				return errDriveRange
+			}
+			if total <= start || total > rawMaxFile || size != 0 && total != size {
+				return errDriveRange
+			}
+			if resp.StatusCode == http.StatusOK && start > 0 {
+				if _, err := io.CopyN(io.Discard, resp.Body, start); err != nil {
+					return err
+				}
+			}
+			size = total
+			for pos < size {
+				b := make([]byte, min(int64(rawChunk), size-pos))
+				if _, err := io.ReadFull(resp.Body, b); err != nil {
+					return err
+				}
+				if pos+int64(len(b)) == size {
+					var extra [1]byte
+					if _, err := io.ReadFull(resp.Body, extra[:]); err != io.EOF {
+						return cmp.Or[error](err, errDriveRange)
+					}
+				}
+				if first != nil {
+					first.Stop()
+				}
+				if err := emit(b); err != nil {
+					return err
+				}
+				pos += int64(len(b))
+			}
 			return nil
 		}
-		span := resp.Header.Get("Content-Range")
-		size := resp.ContentLength
-		var body io.Reader = resp.Body
-		switch resp.StatusCode {
-		case http.StatusPartialContent:
-			_, declared, _ := strings.Cut(span, "/")
-			size, _ = strconv.ParseInt(declared, 10, 64)
-			n := min(size, int64(rawPeekLimit))
-			if size <= 0 || size > rawMaxFile || span != fmt.Sprintf("bytes 0-%d/%d", n-1, size) || resp.ContentLength >= 0 && resp.ContentLength != n {
-				return nil
-			}
-		case http.StatusOK:
-			if span != "" || size <= 0 || size > rawMaxFile {
-				return nil
-			}
-			if size > rawPeekLimit {
-				body = io.LimitReader(body, rawPeekLimit)
-			} // Range ignored.
-		default:
-			return nil
+		_, err = s.request(context.WithValue(requestCtx, mediaReadKey{}, &read), mediaLane, http.MethodGet, target, "", nil, 0, nil)
+		if first != nil {
+			first.Stop()
 		}
-		n := min(size, int64(rawPeekLimit))
-		if b, err := readAdapterBody(body, n); err == nil && int64(len(b)) == n {
-			data, total = b, size
+		cancel()
+		if err == nil || pos == 0 || err == errDriveScope || attempt == driveMaxAttempts || isAuthError(err) || ctx.Err() != nil {
+			return size, err
 		}
-		return nil
-	}}
-	s.request(context.WithValue(ctx, mediaReadKey{}, &r), mediaLane, http.MethodGet, filesURL+"/"+id+"?alt=media&supportsAllDrives=true", "", nil, 0, nil)
-	return data, total
+		if sleepContext(ctx, driveInitialBackoff) != nil {
+			return size, ctx.Err()
+		}
+	}
 }
 
 type rawBuffer []byte
