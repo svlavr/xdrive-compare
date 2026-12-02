@@ -305,6 +305,84 @@ func (r *slotReader) Wake() {
 
 // pos is the next undelivered payload byte. A 200 fallback may repeat the
 // beginning of the frame; verify those blocks but never emit them again.
+func (j *slotRead) consume(resp *http.Response, pos *int, end int, out chan<- []byte) error {
+	start := *pos
+	at := 0
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		if end <= 0 || resp.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", start/slotBlock*(slotHeader+slotBlock), wireSize(end)-1, wireSize(j.size)) {
+			return errDriveRange
+		}
+		at = start
+	case http.StatusOK:
+	default:
+		return errSlotFrame
+	}
+	var h [slotHeader]byte
+	var slab, replay []byte
+	for {
+		if _, err := io.ReadFull(resp.Body, h[:]); err != nil {
+			return err
+		}
+		if string(h[:8]) != slotMagic {
+			return errSlotFrame
+		}
+		seq := int64(binary.BigEndian.Uint64(h[9:]))
+		kind, size := h[8], int(binary.BigEndian.Uint32(h[17:]))
+		if seq < j.seq && (seq >= 0 || seq == -1 && kind == 'I') {
+			return errSlotPending
+		}
+		if seq != j.seq || uint(size) > slotMaxFrame || binary.BigEndian.Uint32(h[21:]) != uint32(at) {
+			return errSlotFrame
+		}
+		if !(kind == 'D' && size > 0 || (kind == 'E' || kind == 'F') && size == 0) {
+			return errSlotFrame
+		}
+		if j.kind == 0 {
+			j.kind, j.size = kind, size
+			close(j.ready)
+		} else if kind != j.kind || size != j.size {
+			return errSlotFrame
+		}
+		stop := cmp.Or(end, size)
+		n := min(slotBlock, size-at)
+		var block []byte
+		if at+n <= *pos {
+			// A full-response retry verifies the replayed prefix without keeping it.
+			if len(replay) < n {
+				replay = make([]byte, n)
+			}
+			block = replay[:n]
+		} else {
+			// Adjacent blocks share an allocation, but each published slice owns
+			// a disjoint part of it and cannot append into its neighbor.
+			if len(slab) < n {
+				slab = make([]byte, min(4*slotBlock, stop-at))
+			}
+			block, slab = slab[:n:n], slab[n:]
+		}
+		if _, err := io.ReadFull(resp.Body, block); err != nil {
+			return err
+		}
+		if crc32.Checksum(block, blockCRC) != binary.BigEndian.Uint32(h[25:]) {
+			return errSlotFrame
+		}
+		at += len(block)
+		if at == stop && (at == size || resp.StatusCode == http.StatusPartialContent) {
+			if _, err := io.ReadFull(resp.Body, h[:1]); err != io.EOF {
+				return cmp.Or[error](err, errSlotFrame)
+			}
+		}
+		if at > *pos {
+			out <- block // Each queue fits every block in its assigned span.
+			*pos = at
+		}
+		if at == stop {
+			return nil
+		}
+	}
+}
+
 func (r *slotReader) get(ctx context.Context, j *slotRead, read *mediaRead, pos *int, end int, out chan<- []byte) error {
 	start := *pos
 	read.byteRange = ""
@@ -312,66 +390,7 @@ func (r *slotReader) get(ctx context.Context, j *slotRead, read *mediaRead, pos 
 		read.byteRange = fmt.Sprintf("bytes=%d-%d", start/slotBlock*(slotHeader+slotBlock), wireSize(end)-1)
 		read.size = end - start
 	}
-	read.consume = func(resp *http.Response) error {
-		at := 0
-		switch resp.StatusCode {
-		case http.StatusPartialContent:
-			if end <= 0 || resp.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", start/slotBlock*(slotHeader+slotBlock), wireSize(end)-1, wireSize(j.size)) {
-				return errDriveRange
-			}
-			at = start
-		case http.StatusOK:
-		default:
-			return errSlotFrame
-		}
-		var h [slotHeader]byte
-		for {
-			if _, err := io.ReadFull(resp.Body, h[:]); err != nil {
-				return err
-			}
-			if string(h[:8]) != slotMagic {
-				return errSlotFrame
-			}
-			seq := int64(binary.BigEndian.Uint64(h[9:]))
-			kind, size := h[8], int(binary.BigEndian.Uint32(h[17:]))
-			if seq < j.seq && (seq >= 0 || seq == -1 && kind == 'I') {
-				return errSlotPending
-			}
-			if seq != j.seq || uint(size) > slotMaxFrame || binary.BigEndian.Uint32(h[21:]) != uint32(at) {
-				return errSlotFrame
-			}
-			if !(kind == 'D' && size > 0 || (kind == 'E' || kind == 'F') && size == 0) {
-				return errSlotFrame
-			}
-			if j.kind == 0 {
-				j.kind, j.size = kind, size
-				close(j.ready)
-			} else if kind != j.kind || size != j.size {
-				return errSlotFrame
-			}
-			stop := cmp.Or(end, size)
-			block := make([]byte, min(slotBlock, size-at))
-			if _, err := io.ReadFull(resp.Body, block); err != nil {
-				return err
-			}
-			if crc32.Checksum(block, blockCRC) != binary.BigEndian.Uint32(h[25:]) {
-				return errSlotFrame
-			}
-			at += len(block)
-			if at == stop && (at == size || resp.StatusCode == http.StatusPartialContent) {
-				if _, err := io.ReadFull(resp.Body, h[:1]); err != io.EOF {
-					return cmp.Or[error](err, errSlotFrame)
-				}
-			}
-			if at > *pos {
-				out <- block // Each queue fits every block in its assigned span.
-				*pos = at
-			}
-			if at == stop {
-				return nil
-			}
-		}
-	}
+	read.consume = func(resp *http.Response) error { return j.consume(resp, pos, end, out) }
 	_, err := r.store.request(context.WithValue(ctx, mediaReadKey{}, read), mediaLane, http.MethodGet, driveMediaURL(r.id(j.seq)), "", nil, 0, nil)
 	return err
 }
@@ -480,7 +499,11 @@ func (r *slotReader) run() {
 				n, err := strconv.ParseInt(number, 10, 64)
 				return err == nil && n > j.seq && r.id(n) == r.id(j.seq) && slices.Contains([]string{"D", "E", "F", "READ"}, kind)
 			}
-			err := r.store.writeFile(r.ctx, r.id(j.seq), "", fmt.Sprintf("READ:%d", j.seq), frameBody('R', j.seq, nil), covered)
+			var body []byte
+			if j.kind != 'E' {
+				body = frameBody('R', j.seq, nil)
+			} // An EMPTY frame already has a marker-sized media body.
+			err := r.store.writeFile(r.ctx, r.id(j.seq), "", fmt.Sprintf("READ:%d", j.seq), body, covered)
 			r.failOn(err)
 			return err
 		})
