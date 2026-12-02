@@ -69,59 +69,107 @@ type inlineTestTransport func(*http.Request) (*http.Response, error)
 
 func (f inlineTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestInlineKnownIDProbeChecksScopeAndCurrentLap(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+func TestInlineHeadOnce(t *testing.T) {
 	const id, name, folder = "slot-1", "streams~x~d~s1", "correct-folder"
-	want := []byte("new generation exact bytes")
-	s := &rawStream{}
-	s.view.Store(inlineTestView(driveFile{ID: id, Name: name, Description: "data:1"}))
-	d := &driveStorage{driveShared: &driveShared{folder: folder, tokenLock: make(chan struct{}, 1)}}
-	s.store = d
-	d.permits[metadataLane] = make(chan struct{}, 1)
-	d.oauth.Store(&driveToken{AccessToken: "fake", expires: time.Now().Add(time.Hour)})
-	var calls atomic.Int32
-	d.clients[metadataLane] = &http.Client{Transport: inlineTestTransport(func(r *http.Request) (*http.Response, error) {
-		if got := r.URL.Query(); r.Method != "GET" || r.URL.Path != "/drive/v3/files/"+id || got.Get("alt") != "" || !strings.Contains(got.Get("fields"), "parents") {
-			t.Errorf("wrong request %s %s", r.Method, r.URL)
-		}
-		reply := driveFile{ID: id, Name: name, Parents: []string{folder}, Description: testInlineDescription("101", want)}
-		switch calls.Add(1) {
-		case 1:
-			reply.Description = testInlineDescription("1", []byte("stale"))
-		case 2:
-			reply.Parents = []string{"another-folder"}
-		case 3:
-			reply.Trashed = true
-		}
-		body, _ := json.Marshal(reply)
-		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body))}, nil
-	})}
-	j := &rawRead{slot: driveFile{ID: id, Name: name}, label: "101", seq: 101, head: make(chan struct{})}
-	got := make(chan rawPrefix, 1)
-	done := make(chan struct{})
-	go func() { s.probeInline(ctx, j, got); close(done) }()
-	select {
-	case <-got:
-		t.Fatal("publication escaped queued reader before its ordered turn")
-	case <-time.After(30 * time.Millisecond):
-	}
-	if n := calls.Load(); n != 0 {
-		t.Fatalf("queued job performed %d metadata GETs", n)
-	}
-	close(j.head)
-	select {
-	case p := <-got:
-		if calls.Load() != 4 || !bytes.Equal(p.data, want) || !p.matches(driveFile{Description: testInlineDescription("101", want)}) || p.matches(driveFile{Description: "data:101"}) {
-			t.Fatalf("unexpected candidate after %d calls: %+v", calls.Load(), p)
-		}
-	case <-ctx.Done():
-		t.Fatal("verified current publication was not found")
-	}
-	select {
-	case <-done:
-	case <-ctx.Done():
-		t.Fatal("probe did not terminate")
+	want := []byte("verified current inline bytes")
+	for _, tc := range []struct {
+		name       string
+		mutate     func(*driveFile)
+		readyEarly bool
+		cancel     bool
+		cooldown   bool
+		wantCalls  int32
+		wantHit    bool
+	}{
+		{name: "current generation", wantCalls: 1, wantHit: true},
+		{name: "old generation is a terminal miss", mutate: func(f *driveFile) {
+			f.Description = testInlineDescription("1", want)
+		}, wantCalls: 1},
+		{name: "scope mismatch", mutate: func(f *driveFile) { f.Parents = []string{"another-folder"} }, wantCalls: 1},
+		{name: "trashed publication", mutate: func(f *driveFile) { f.Trashed = true }, wantCalls: 1},
+		{name: "LIST provides expected generation first", readyEarly: true},
+		{name: "cancellation during delayed probe", cancel: true},
+		{name: "quota cooldown", cooldown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+
+			stale := driveFile{ID: id, Name: name, Description: "data:1"}
+			current := driveFile{ID: id, Name: name, Parents: []string{folder}, Description: testInlineDescription("101", want)}
+			s := &rawStream{}
+			s.view.Store(inlineTestView(stale))
+			d := &driveStorage{driveShared: &driveShared{folder: folder, tokenLock: make(chan struct{}, 1)}}
+			s.store = d
+			d.permits[metadataLane] = make(chan struct{}, 1)
+			d.oauth.Store(&driveToken{AccessToken: "fake", expires: time.Now().Add(time.Hour)})
+			if tc.cooldown {
+				d.coolUntil = time.Now().Add(10 * time.Second)
+			}
+
+			j := &rawRead{slot: stale, label: "101", seq: 101, head: make(chan struct{})}
+			var calls atomic.Int32
+			d.clients[metadataLane] = &http.Client{Transport: inlineTestTransport(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				if r.Method != http.MethodGet || r.URL.Path != "/drive/v3/files/"+id || r.URL.Query().Get("alt") != "" || !strings.Contains(r.URL.Query().Get("fields"), "parents") {
+					t.Errorf("wrong metadata request %s %s", r.Method, r.URL)
+				}
+				if elapsed := time.Since(j.headAt); elapsed < rawInlineHeadDelay {
+					t.Errorf("metadata GET started after %v, before ordered head delay %v", elapsed, rawInlineHeadDelay)
+				}
+				reply := current
+				if tc.mutate != nil {
+					tc.mutate(&reply)
+				}
+				body, err := json.Marshal(reply)
+				if err != nil {
+					return nil, err
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body))}, nil
+			})}
+
+			started, done := make(chan struct{}), make(chan struct{})
+			got := make(chan rawPrefix, 1)
+			go func() {
+				defer close(done)
+				close(started)
+				s.probeInline(ctx, j, got)
+			}()
+			<-started
+			j.headAt = time.Now()
+			close(j.head)
+			if tc.readyEarly || tc.cancel {
+				time.Sleep(30 * time.Millisecond)
+				if n := calls.Load(); n != 0 {
+					t.Fatalf("performed %d metadata GETs before the delay", n)
+				}
+			}
+			if tc.readyEarly {
+				s.view.Store(inlineTestView(current))
+			}
+			if tc.cancel {
+				cancel()
+			}
+			select {
+			case <-done:
+			case <-time.After(3500 * time.Millisecond):
+				t.Fatal("one-shot probe did not terminate")
+			}
+			if n := calls.Load(); n != tc.wantCalls {
+				t.Fatalf("performed %d metadata GETs, want %d", n, tc.wantCalls)
+			}
+			select {
+			case candidate := <-got:
+				if !tc.wantHit || !bytes.Equal(candidate.data, want) || !candidate.matches(current) || candidate.matches(stale) {
+					t.Fatalf("unexpected candidate: %+v", candidate)
+				}
+			default:
+				if tc.wantHit {
+					t.Fatal("current generation was not delivered")
+				}
+			}
+		})
 	}
 }
 

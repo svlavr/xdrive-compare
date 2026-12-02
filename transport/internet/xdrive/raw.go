@@ -25,19 +25,20 @@ import (
 
 const (
 	// Experimental marker: stock peers cannot consume inline descriptions.
-	rawProtocol     = "XDRVRAW2I"
-	rawInlineMax    = 14 << 10
-	rawProbeInline  = true
-	rawTick         = 100 * time.Millisecond
-	rawSlots        = 100
-	rawMinFile      = 512 << 10
-	rawMaxFile      = 2 << 20
-	rawChunk        = 32 << 10
-	rawReserve      = 4
-	rawReadAhead    = 8
-	rawPeekLimit    = 64 << 10
-	rawMIME         = "application/x-xdrive-"
-	rawStallTimeout = time.Minute
+	rawProtocol        = "XDRVRAW2I"
+	rawInlineMax       = 14 << 10
+	rawProbeInline     = true
+	rawInlineHeadDelay = 650 * time.Millisecond
+	rawTick            = 100 * time.Millisecond
+	rawSlots           = 100
+	rawMinFile         = 512 << 10
+	rawMaxFile         = 2 << 20
+	rawChunk           = 32 << 10
+	rawReserve         = 4
+	rawReadAhead       = 8
+	rawPeekLimit       = 64 << 10
+	rawMIME            = "application/x-xdrive-"
+	rawStallTimeout    = time.Minute
 )
 
 var (
@@ -656,33 +657,24 @@ func (s *rawStream) probeSlot(ctx context.Context, j *rawRead, result chan<- raw
 	}
 }
 
-// Only the current ordered head adds a metadata probe alongside its stock media probe.
+// Give LIST a short first chance, then try one logical metadata lookup for the ordered head.
 func (s *rawStream) probeInline(ctx context.Context, j *rawRead, result chan<- rawPrefix) {
-	if waitContext(ctx, j.head) != nil {
+	if waitContext(ctx, j.head) != nil || sleepContext(ctx, time.Until(j.headAt.Add(rawInlineHeadDelay))) != nil {
 		return
 	}
-	tick := time.NewTicker(rawTick)
-	defer tick.Stop()
+	v := s.view.Load()
+	f := v.at(j.slot.Name)
+	if v.gone || v.ended || f.ID != "" && f.ID != j.slot.ID || j.matches(f) || s.store.cooling() {
+		return
+	}
 	client := traceDrive(ctx, j.slot.Name, "seq:"+j.label, "inline_metadata")
-	for ctx.Err() == nil {
-		v := s.view.Load()
-		f := v.at(j.slot.Name)
-		if v.gone || v.ended || f.ID != "" && f.ID != j.slot.ID || j.matches(f) {
-			return
-		}
-		if !s.store.cooling() {
-			f, err := s.store.readFile(client, j.slot.ID, "id,name,parents,trashed,description")
-			if err == nil && f.ID == j.slot.ID && f.Name == j.slot.Name && !f.Trashed && slices.Contains(f.Parents, s.store.folder) {
-				if data, err := readInline(f.Description, j.label); err == nil && data != nil {
-					p := rawPrefix{description: "data:" + j.label, inline: f.Description, size: int64(len(data)), data: data}
-					sendUntil(ctx, result, p, nil, nil)
-					return
-				}
-			}
-		}
-		if waitContext(ctx, tick.C) != nil {
-			return
-		}
+	f, err := s.store.readFile(client, j.slot.ID, "id,name,parents,trashed,description")
+	if err != nil || f.ID != j.slot.ID || f.Name != j.slot.Name || f.Trashed || !slices.Contains(f.Parents, s.store.folder) {
+		return
+	}
+	if data, err := readInline(f.Description, j.label); err == nil && data != nil {
+		p := rawPrefix{description: "data:" + j.label, inline: f.Description, size: int64(len(data)), data: data}
+		sendUntil(ctx, result, p, nil, nil)
 	}
 }
 
