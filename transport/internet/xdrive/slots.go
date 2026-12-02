@@ -149,11 +149,12 @@ type slotWriter struct {
 	slotDirection
 	input          chan []byte
 	lock, done     chan struct{}
+	copied         chan struct{}
 	acked, started atomic.Int64
 }
 
 func newSlotWriter(d slotDirection) *slotWriter {
-	w := &slotWriter{slotDirection: d, input: make(chan []byte), lock: make(chan struct{}, 1), done: make(chan struct{})}
+	w := &slotWriter{slotDirection: d, input: make(chan []byte), lock: make(chan struct{}, 1), done: make(chan struct{}), copied: make(chan struct{})}
 	w.acked.Store(-1)
 	w.started.Store(-1)
 	go w.run()
@@ -167,9 +168,11 @@ func (w *slotWriter) writeUntil(p []byte, deadline, closing <-chan struct{}) (in
 	defer func() { <-w.lock }()
 	n := 0
 	for chunk := range slices.Chunk(p, min(w.segmentBytes, 64<<10)) {
-		if err := sendUntil(w.ctx, w.input, bytes.Clone(chunk), deadline, closing); err != nil {
+		if err := sendUntil(w.ctx, w.input, chunk, deadline, closing); err != nil {
 			return n, err
 		}
+		// An admitted slice remains borrowed until the writer has copied it.
+		<-w.copied
 		n += len(chunk)
 	}
 	return n, nil
@@ -223,6 +226,7 @@ func (w *slotWriter) run() {
 			continue
 		case b := <-input:
 			buf.Write(b)
+			w.copied <- struct{}{}
 			continue
 		case <-tick.C:
 		}
@@ -480,7 +484,11 @@ func (r *slotReader) run() {
 				n, err := strconv.ParseInt(number, 10, 64)
 				return err == nil && n > j.seq && r.id(n) == r.id(j.seq) && slices.Contains([]string{"D", "E", "F", "READ"}, kind)
 			}
-			err := r.store.writeFile(r.ctx, r.id(j.seq), "", fmt.Sprintf("READ:%d", j.seq), frameBody('R', j.seq, nil), covered)
+			var body []byte
+			if j.kind != 'E' {
+				body = frameBody('R', j.seq, nil)
+			} // An EMPTY frame already has a marker-sized media body.
+			err := r.store.writeFile(r.ctx, r.id(j.seq), "", fmt.Sprintf("READ:%d", j.seq), body, covered)
 			r.failOn(err)
 			return err
 		})
