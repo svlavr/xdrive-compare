@@ -25,19 +25,21 @@ import (
 
 const (
 	// Experimental marker: stock peers cannot consume inline descriptions.
-	rawProtocol     = "XDRVRAW2I"
-	rawInlineMax    = 14 << 10
-	rawProbeInline  = true
-	rawTick         = 100 * time.Millisecond
-	rawSlots        = 100
-	rawMinFile      = 512 << 10
-	rawMaxFile      = 2 << 20
-	rawChunk        = 32 << 10
-	rawReserve      = 4
-	rawReadAhead    = 8
-	rawPeekLimit    = 64 << 10
-	rawMIME         = "application/x-xdrive-"
-	rawStallTimeout = time.Minute
+	rawProtocol           = "XDRVRAW2I"
+	rawInlineMax          = 14 << 10
+	rawProbeInline        = true
+	rawTick               = 100 * time.Millisecond
+	rawSlots              = 100
+	rawMinFile            = 512 << 10
+	rawMaxFile            = 2 << 20
+	rawChunk              = 32 << 10
+	rawReserve            = 4
+	rawReadAhead          = 8
+	rawPeekLimit          = 64 << 10
+	rawHeartbeatPeekLimit = 1000
+	rawHeartbeatPeekWait  = 5 * rawTick
+	rawMIME               = "application/x-xdrive-"
+	rawStallTimeout       = time.Minute
 )
 
 var (
@@ -531,8 +533,22 @@ func (s *rawStream) readRevision(ctx context.Context, j *rawRead) error {
 				driveEvent(ctx, f.Name, j.revision.Description, "inline_list", " bytes=", len(data))
 				return sendUntil(ctx, j.data, data, nil, nil)
 			}
-			if f.Description == "heartbeat:"+j.label && (f.Size < 100 || f.Size > 1000) {
-				return errDriveScope
+			if f.Description == "heartbeat:"+j.label {
+				if f.Size < 100 || f.Size > rawHeartbeatPeekLimit {
+					return errDriveScope
+				}
+				// Preserve the revision worker as the owner and avoid competing with a
+				// predictive media probe already registered for this sequence.
+				if j.direct == nil && f.MimeType == rawMediaType(f.Description, f.Size) && !s.store.cooling() {
+					probeCtx, cancel := context.WithTimeout(ctx, rawHeartbeatPeekWait)
+					p := s.store.peek(probeCtx, j, rawHeartbeatPeekLimit, "heartbeat_direct")
+					cancel()
+					if p.matches(f) && int64(len(p.data)) == f.Size {
+						j.revision = f
+						driveEvent(ctx, f.Name, f.Description, "heartbeat_direct_hit", " bytes=", len(p.data))
+						return sendUntil(ctx, j.data, p.data, nil, nil)
+					}
+				}
 			}
 			j.revision = f
 			if p := j.prefix.Load(); p != nil {
@@ -576,8 +592,8 @@ func (p *rawPrefix) matches(f driveFile) bool {
 }
 
 // The type, sequence, size and bytes must all come from the SAME media response.
-func (s *driveStorage) peek(ctx context.Context, j *rawRead) (p rawPrefix) {
-	r := mediaRead{size: rawPeekLimit, byteRange: "bytes=0-65535", consume: func(resp *http.Response) error {
+func (s *driveStorage) peek(ctx context.Context, j *rawRead, limit int, operation string) (p rawPrefix) {
+	r := mediaRead{size: limit, byteRange: fmt.Sprintf("bytes=0-%d", limit-1), consume: func(resp *http.Response) error {
 		typ := resp.Header.Get("Content-Type")
 		size, err := strconv.ParseInt(typ[strings.LastIndexByte(typ, '-')+1:], 10, 64)
 		if err != nil || size <= 0 || size > rawMaxFile {
@@ -590,7 +606,7 @@ func (s *driveStorage) peek(ctx context.Context, j *rawRead) (p rawPrefix) {
 				return nil
 			}
 		}
-		n := min(size, int64(rawPeekLimit))
+		n := min(size, int64(limit))
 		wireSize := n
 		var body io.Reader = resp.Body
 		switch resp.StatusCode {
@@ -620,7 +636,7 @@ func (s *driveStorage) peek(ctx context.Context, j *rawRead) (p rawPrefix) {
 		}
 		return nil
 	}}
-	ctx = traceDrive(ctx, j.slot.Name, "seq:"+j.label, "direct")
+	ctx = traceDrive(ctx, j.slot.Name, "seq:"+j.label, operation)
 	// Leave reserved head permits available for the immutable GET if this probe stalls.
 	s.request(context.WithValue(ctx, mediaReadKey{}, &r), mediaLane, http.MethodGet, filesURL+"/"+j.slot.ID+"?alt=media&supportsAllDrives=true", "", nil, 0, nil)
 	return p
@@ -645,7 +661,7 @@ func (s *rawStream) probeSlot(ctx context.Context, j *rawRead, result chan<- raw
 			return
 		}
 		if !s.store.cooling() {
-			if p := s.store.peek(ctx, j); p.data != nil {
+			if p := s.store.peek(ctx, j, rawPeekLimit, "direct"); p.data != nil {
 				sendUntil(ctx, result, p, nil, nil)
 				return
 			}
