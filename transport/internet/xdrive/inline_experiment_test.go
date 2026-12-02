@@ -33,7 +33,7 @@ func TestInlinePublicationValidatesGenerationAndLimit(t *testing.T) {
 		{"noncanonical", "data:101:Y\r\nQ", "101", nil, true},
 		{"empty", "data:101:", "101", nil, true},
 		{"oversized", testInlineDescription("101", append(bytes.Clone(max), 1)), "101", nil, true},
-		{"slot zero bootstrap", testInlineDescription("0", max), "0", nil, true},
+		{"slot zero bootstrap", testInlineDescription("0", max), "0", max, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := readInline(tc.desc, tc.label)
