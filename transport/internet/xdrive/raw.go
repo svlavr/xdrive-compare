@@ -31,7 +31,7 @@ const (
 	rawSlots         = 100
 	rawPublishWindow = 32
 	rawWindowReads   = 10
-	rawReadStagger   = 150 * time.Millisecond
+	rawReadStagger   = 80 * time.Millisecond
 	rawMinFile       = 512 << 10
 	rawMaxFile       = 2 << 20
 	rawReserve       = 4
