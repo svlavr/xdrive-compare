@@ -116,7 +116,7 @@ func TestFeedbackPhysicalRepeat(t *testing.T) {
 			if wake != "unknown" && wake != "partial" && wake != "bad_replay" {
 				for {
 					f.mu.Lock()
-					held := f.epoch.held
+					held := f.epoch.pending.held
 					f.mu.Unlock()
 					if held > 0 {
 						break
@@ -188,8 +188,8 @@ func TestFeedbackPhysicalRepeat(t *testing.T) {
 			if calls.Load() != want {
 				t.Fatalf("%d physical calls, want %d", calls.Load(), want)
 			}
-			if wake == "list" && (f.epoch.starts != 2 || f.epoch.held != 1) {
-				t.Fatalf("physical counts starts=%d held=%d", f.epoch.starts, f.epoch.held)
+			if wake == "list" && (f.epoch.pending.starts != 2 || f.epoch.pending.held != 1) {
+				t.Fatalf("physical counts starts=%d held=%d", f.epoch.pending.starts, f.epoch.pending.held)
 			}
 		})
 	}
@@ -212,7 +212,7 @@ func TestFeedbackObservedService(t *testing.T) {
 	f.verified(3, t0.Add(34*time.Second))
 	f.prefix(2, t0.Add(35*time.Second))
 	f.ordered(2, 3, t0.Add(60*time.Second))
-	s := f.epoch.score(t0.Add(60 * time.Second))
+	s := f.epoch.score()
 	if f.epoch.n != 3 || f.epoch.known != 2 || s.l != time.Second || s.headL != 4*time.Second || f.epoch.preReady != 1 {
 		t.Fatalf("epoch %d/%d score %+v", f.epoch.n, f.epoch.known, s)
 	}
@@ -226,7 +226,7 @@ func TestFeedbackBracketSearch(t *testing.T) {
 	now := t0
 	measure := func(wait time.Duration, starts int) {
 		now = now.Add(12 * time.Second)
-		e := feedbackEpoch{began: now.Add(-12 * time.Second), scoring: now.Add(-12 * time.Second), n: 12, known: 12, eligible: 12, diff: 8, held: 4, starts: starts, bytes: 12000}
+		e := feedbackEpoch{began: now.Add(-12 * time.Second), scoring: now.Add(-12 * time.Second), active: 12 * time.Second, n: 12, known: 12, eligible: 12, diff: 8, held: 4, starts: starts, bytes: 12000}
 		for i := range 12 {
 			e.waits[i], e.headWaits[i] = wait, wait
 		}
@@ -472,4 +472,211 @@ func TestFeedbackOrderedReceipt(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("reader not joined")
 	}
+}
+
+// Simulate one normal interval through the same admission, verification, prefix,
+// promotion, and ordered-completion callbacks used by the receive workers.
+func feedbackPaidOutput(t *testing.T, f *rawFeedback, seq int64, size int, begin time.Time) {
+	t.Helper()
+	f.started(seq)
+	f.promote(seq, begin)
+	for i := 0; i < 2; i++ {
+		f.dispatch(seq+3, 1)
+	}
+	tail := &rawWindowJob{rawSlot: f.stream.slot(clientBank, seq+3), seq: seq + 3, head: make(chan struct{})}
+	if err := f.repeat(t.Context(), tail); err != nil {
+		t.Fatal(err)
+	}
+	f.verified(seq+1, begin.Add(10*time.Millisecond))
+	f.prefix(seq, begin.Add(100*time.Millisecond))
+	f.ordered(seq, size, begin.Add(time.Second))
+}
+func TestRetainedBaselineClosedIntervals(t *testing.T) {
+	for _, mode := range []string{"service", "observe"} {
+		t.Run(mode, func(t *testing.T) {
+			f := feedbackStream(t, mode).feedback
+			t0 := time.Now()
+			f.setup = true
+			f.arm("baseline", 9, t0, false)
+			gen, cut := f.generation, f.scoreFrom
+			for i := range 7 {
+				feedbackPaidOutput(t, f, int64(i), 100, t0.Add(time.Duration(i)*time.Second))
+			}
+			e := &f.epoch
+			if e.n != 7 || e.known != 7 || e.starts != 14 || e.early != 7 || e.eligible != 7 || e.active != 7*time.Second {
+				t.Fatal("first stint", e.n, e.known, e.starts, e.active, e.early, e.eligible)
+			}
+			f.promote(7, t0.Add(7*time.Second))
+			for range 3 {
+				f.dispatch(9, 1)
+			}
+			e.pending.early, e.pending.held, e.pending.diff, e.pending.stale, e.pending.eligible = 2, 2, 2, 2, 2
+			f.check(t0.Add(12 * time.Second))
+			if !f.paused || f.retainUntil != t0.Add(27*time.Second) || e.pending != (feedbackInterval{}) {
+				t.Fatal("open tail retained", e.pending, f.retainUntil)
+			}
+			for range 4 {
+				f.dispatch(9, 1)
+			}
+			f.hold("quiet", t0.Add(13*time.Second))
+			f.evidence(7, t0.Add(15*time.Second), true)
+			f.prefix(7, t0.Add(16*time.Second))
+			f.dispatch(7, 1)
+			if !f.paused || f.generation != gen || e.pending.starts != 0 {
+				t.Fatal("demand scored wake starts")
+			}
+			f.ordered(7, 1<<20, t0.Add(17*time.Second))
+			if f.paused || f.generation != gen || f.scoreFrom != cut || e.wakes != 1 || e.n != 7 || e.large != 0 || e.bytes != 700 || e.quiet != 10*time.Second {
+				t.Fatal("wake charged or rearmed", f.generation, e.n, e.bytes, e.quiet, e.wakes)
+			}
+			for i := range 4 {
+				feedbackPaidOutput(t, f, int64(8+i), 100, t0.Add(time.Duration(17+i)*time.Second))
+			}
+			s := e.score()
+			if e.n != 11 || e.known != 11 || e.eligible != 11 || e.early != 11 || e.starts != 22 || e.held != 0 || e.active != 11*time.Second || s.c != 2 || s.g != 100 || s.rate != 1 {
+				t.Fatal("active intervals", e.n, e.known, e.eligible, e.early, e.starts, e.active, s)
+			}
+			if f.totalStarts != 30 || f.scoredStarts != 22 {
+				t.Fatal("cost reconciliation", f.totalStarts, f.scoredStarts)
+			}
+			feedbackPaidOutput(t, f, 12, 100, t0.Add(21*time.Second))
+			if f.scoredStarts != 24 || f.totalStarts != 32 || f.generation != gen+1 {
+				t.Fatal("arm did not qualify", f.scoredStarts, f.totalStarts, f.generation)
+			}
+			if mode == "service" && (f.horizon != 4 || f.state != "candidate" || f.base.g != 100 || f.base.c != 2) {
+				t.Fatal("no real challenger", f.state, f.horizon, f.base)
+			}
+			if mode == "observe" && (f.horizon != 9 || f.state != "baseline") {
+				t.Fatal("observe changed policy")
+			}
+		})
+	}
+}
+func TestRetentionBoundaries(t *testing.T) {
+	for _, cause := range []string{"washout", "long", "absolute", "error", "pressure", "switch", "candidate", "confirm", "dispose"} {
+		t.Run(cause, func(t *testing.T) {
+			f := feedbackStream(t, "service").feedback
+			t0 := time.Now()
+			f.setup = true
+			f.demand = t0
+			f.lastStarted = 9
+			began := t0
+			if cause == "absolute" {
+				began = t0.Add(-80 * time.Second)
+			}
+			state := "baseline"
+			if cause == "candidate" || cause == "confirm" {
+				state = cause
+			}
+			d := 9
+			if state == "candidate" {
+				d = 4
+			}
+			f.arm(state, d, began, true)
+			gen := f.generation
+			f.check(t0.Add(5 * time.Second))
+			if state != "baseline" {
+				f.evidence(0, t0.Add(7*time.Second), true)
+				if f.state != "baseline" || f.horizon != 9 || f.generation == gen || f.scoreFrom != 10 || f.epoch.wakes != 0 {
+					t.Fatal("resumed B/A2", f.state, f.horizon, f.generation)
+				}
+				return
+			}
+			switch cause {
+			case "washout":
+				f.evidence(0, t0.Add(7*time.Second), true)
+				f.ordered(0, 100, t0.Add(8*time.Second))
+				if f.generation != gen || f.scoreFrom != 10 || !f.epoch.interval.IsZero() {
+					t.Fatal("new washout or early scoring")
+				}
+				f.promote(10, t0.Add(9*time.Second))
+				if f.epoch.scoring != t0.Add(9*time.Second) || f.epoch.interval != f.epoch.scoring {
+					t.Fatal("washout did not finish")
+				}
+			case "long", "absolute":
+				until := t0.Add(20 * time.Second)
+				if cause == "absolute" {
+					until = t0.Add(10 * time.Second)
+				}
+				if dt, _ := f.deadline(); dt != until {
+					t.Fatal(dt, until)
+				}
+				f.evidence(0, until.Add(-time.Millisecond), true)
+				if f.retainUntil != until || !f.paused {
+					t.Fatal("demand extended original bounds")
+				}
+				f.ordered(0, 100, until)
+				if f.generation == gen || f.epoch.wakes != 0 || f.state != "baseline" || f.scoreFrom != 10 {
+					t.Fatal("late anchor earned credit")
+				}
+			case "error", "pressure":
+				f.hold(cause, t0.Add(6*time.Second))
+				if !f.retainUntil.IsZero() || f.generation == gen || f.state != "cold" || !f.paused || f.horizon != 9 {
+					t.Fatal("hazard retained A1", f.state)
+				}
+			case "switch":
+				f.arm("candidate", 4, t0.Add(6*time.Second), true)
+				if !f.retainUntil.IsZero() || f.generation == gen {
+					t.Fatal("retained across genuine setting switch")
+				}
+			case "dispose":
+				f.list(&rawView{ended: true}, t0.Add(6*time.Second))
+				if !f.retainUntil.IsZero() || !f.stopped {
+					t.Fatal("terminal view retained baseline")
+				}
+			}
+		})
+	}
+}
+func TestRetainedSizeMix(t *testing.T) {
+	f := feedbackStream(t, "service").feedback
+	t0 := time.Now()
+	f.setup = true
+	f.arm("baseline", 9, t0, false)
+	for i := range 9 {
+		feedbackPaidOutput(t, f, int64(i), 100, t0.Add(time.Duration(i)*time.Second))
+	}
+	f.promote(9, t0.Add(9*time.Second))
+	f.check(t0.Add(14 * time.Second))
+	f.ordered(9, 100, t0.Add(15*time.Second))
+	gen := f.generation
+	for i := range 3 {
+		feedbackPaidOutput(t, f, int64(10+i), 128<<10, t0.Add(time.Duration(15+i)*time.Second))
+	}
+	if f.epoch.n != 12 || f.state != "baseline" || f.generation != gen {
+		t.Fatal("trial before four post-wake observations", f.epoch.n, f.state)
+	}
+	feedbackPaidOutput(t, f, 13, 128<<10, t0.Add(18*time.Second))
+	if f.epoch.n != 0 || f.generation != gen+1 || f.state != "baseline" || f.horizon != 9 {
+		t.Fatal("mixed A1 used for challenger")
+	}
+}
+func TestSuspendedExpiryWithoutLIST(t *testing.T) {
+	f := feedbackStream(t, "service").feedback
+	now := time.Now()
+	f.setup = true
+	f.demand = now.Add(-6 * time.Second)
+	f.arm("baseline", 9, now.Add(-90*time.Second+50*time.Millisecond), false)
+	f.check(now)
+	if f.retainUntil.IsZero() {
+		t.Fatal("did not suspend")
+	}
+	ch := f.wake
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); f.supervise(ctx) }()
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatal("expiry requires LIST")
+	}
+	f.mu.Lock()
+	cold := f.state == "cold" && f.retainUntil.IsZero()
+	f.mu.Unlock()
+	if !cold {
+		t.Fatal("expired suspended A1 remained live")
+	}
+	cancel()
+	<-done
 }

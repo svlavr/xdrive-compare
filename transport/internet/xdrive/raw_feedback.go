@@ -51,7 +51,15 @@ type feedbackPoint struct {
 	listed          bool
 	evidence, ready time.Time
 }
+
+// Starts and repeat observations become comparable to ordered bytes and time
+// only when an ordered generation closes the same observation interval.
+type feedbackInterval struct{ starts, eligible, diff, held, early, stale int }
 type feedbackEpoch struct {
+	interval, gap                                                                     time.Time
+	active, quiet                                                                     time.Duration
+	pending                                                                           feedbackInterval
+	wakes, oldSizeClass, postN, postLarge                                             int
 	began, scoring                                                                    time.Time
 	n, known, large, eligible, diff, starts, washStarts, held, early, censored, stale int
 	bytes                                                                             int64
@@ -63,7 +71,18 @@ type feedbackScore struct {
 	c, g, mix, rate, coverage, listShare float64
 }
 
-func (e *feedbackEpoch) score(now time.Time) feedbackScore {
+func (e *feedbackEpoch) commitInterval(now time.Time) {
+	e.active += now.Sub(e.interval)
+	e.interval = now
+	e.starts += e.pending.starts
+	e.eligible += e.pending.eligible
+	e.diff += e.pending.diff
+	e.held += e.pending.held
+	e.early += e.pending.early
+	e.stale += e.pending.stale
+	e.pending = feedbackInterval{}
+}
+func (e *feedbackEpoch) score() feedbackScore {
 	s := feedbackScore{l: -1, worst: -1, headL: -1, c: -1, g: -1}
 	if e.known > 0 {
 		w := e.waits[:e.known]
@@ -76,7 +95,7 @@ func (e *feedbackEpoch) score(now time.Time) feedbackScore {
 		slices.Sort(h)
 		s.headL = h[(9*len(h)+9)/10-1]
 		s.mix, s.coverage, s.c = float64(e.large)/float64(e.n), float64(e.known)/float64(e.n), float64(e.starts)/float64(e.n)
-		if sec := now.Sub(e.scoring).Seconds(); sec > 0 {
+		if sec := e.active.Seconds(); sec > 0 {
 			s.g, s.rate = float64(e.bytes)/sec, float64(e.n)/sec
 		}
 	}
@@ -139,6 +158,8 @@ type rawFeedback struct {
 	promoted, demand                 time.Time
 	points                           [rawWindowReads + 1]feedbackPoint
 	resumeSettled                    bool
+	retainUntil                      time.Time // Frozen when A1 first observes quiet, including its original absolute age.
+	totalStarts, scoredStarts        uint64
 	setup, paused, pressure, stopped bool
 	horizon, incumbent, trial, fixed int
 	wake                             chan struct{}
@@ -174,7 +195,7 @@ func (f *rawFeedback) point(seq int64) *feedbackPoint {
 func (f *rawFeedback) broadcast() { close(f.wake); f.wake = make(chan struct{}) }
 func (f *rawFeedback) emit(stage, reason string, now time.Time) {
 	e := &f.epoch
-	s := e.score(now)
+	s := e.score()
 	ms := func(d time.Duration) int64 {
 		if d < 0 {
 			return -1
@@ -186,9 +207,20 @@ func (f *rawFeedback) emit(stage, reason string, now time.Time) {
 		if e.scoring.IsZero() {
 			wash = now.Sub(e.began)
 		} else {
-			elapsed = now.Sub(e.scoring)
+			elapsed = e.active
 			wash = e.scoring.Sub(e.began)
 		}
+	}
+	wall, quiet := time.Duration(0), e.quiet
+	if !e.began.IsZero() {
+		wall = now.Sub(e.began)
+	}
+	if !e.gap.IsZero() {
+		quiet += now.Sub(e.gap)
+	}
+	retained := 0
+	if !f.retainUntil.IsZero() {
+		retained = 1
 	}
 	c := int64(-1)
 	if s.c >= 0 {
@@ -198,9 +230,13 @@ func (f *rawFeedback) emit(stage, reason string, now time.Time) {
 		" generation=", f.generation, " state=", f.state, " reason=", reason, " old=", f.incumbent, " trial=", f.trial, " chosen=", f.horizon,
 		" n=", e.n, " known=", e.known, " eligible=", e.eligible, " starts=", e.starts, " held=", e.held, " bytes=", e.bytes,
 		" elapsed_ms=", ms(elapsed), " l_ms=", ms(s.l), " c_milli=", c, " g_bps=", int64(s.g), " wash_starts=", e.washStarts,
-		" wash_ms=", ms(wash), " max_ms=", ms(s.worst), " diff=", e.diff, " early=", e.early, " censored=", e.censored, " stale=", e.stale, " head_l_ms=", ms(s.headL), " listed_known=", e.listedKnown, " pre_ready=", e.preReady)
+		" wash_ms=", ms(wash), " max_ms=", ms(s.worst), " diff=", e.diff, " early=", e.early, " censored=", e.censored, " stale=", e.stale, " head_l_ms=", ms(s.headL), " listed_known=", e.listedKnown, " pre_ready=", e.preReady,
+		" wall_ms=", ms(wall), " quiet_ms=", ms(quiet), " retained=", retained, " wakes=", e.wakes,
+		" pending_starts=", e.pending.starts, " session_starts=", f.totalStarts, " session_scored_starts=", f.scoredStarts,
+		" session_excluded_starts=", f.totalStarts-f.scoredStarts-uint64(e.pending.starts))
 }
 func (f *rawFeedback) arm(state string, d int, now time.Time, wash bool) {
+	f.retainUntil = time.Time{}
 	f.state, f.horizon = state, d
 	f.generation++
 	f.epoch = feedbackEpoch{began: now}
@@ -208,7 +244,7 @@ func (f *rawFeedback) arm(state string, d int, now time.Time, wash bool) {
 	if wash {
 		f.scoreFrom = max(f.scoreFrom, f.lastStarted+1)
 	} else {
-		f.epoch.scoring = now
+		f.epoch.scoring, f.epoch.interval = now, now
 	}
 	f.broadcast()
 }
@@ -231,14 +267,17 @@ func (f *rawFeedback) resume(now time.Time) {
 	f.emit("trial", "renewed", now)
 }
 func (f *rawFeedback) demandAt(now time.Time) {
-	f.demand = now
-	if f.setup && f.paused && !f.pressure && !f.stopped {
+	if now.After(f.demand) {
+		f.demand = now
+	}
+	if f.setup && f.retainUntil.IsZero() && f.paused && !f.pressure && !f.stopped {
 		f.resume(now)
 	}
 }
 func (f *rawFeedback) evidence(seq int64, now time.Time, listed bool) {
 	p := f.point(seq)
 	if p.evidence.IsZero() {
+		f.check(now)
 		p.evidence, p.listed = now, listed
 		f.demandAt(now)
 	}
@@ -246,6 +285,7 @@ func (f *rawFeedback) evidence(seq int64, now time.Time, listed bool) {
 func (f *rawFeedback) prefix(seq int64, now time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.check(now)
 	f.point(seq).ready = now
 	f.demandAt(now)
 }
@@ -253,8 +293,8 @@ func (f *rawFeedback) verified(seq int64, now time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if seq > f.head {
-		if !f.epoch.scoring.IsZero() {
-			f.epoch.early++
+		if !f.epoch.interval.IsZero() {
+			f.epoch.pending.early++
 		}
 		for n := f.head; n < seq; n++ {
 			f.evidence(n, now, false)
@@ -270,7 +310,7 @@ func (f *rawFeedback) promote(seq int64, now time.Time) {
 	// occupant's listing cannot authorize this generation.
 	f.refreshList(f.stream.view.Load(), now)
 	if f.setup && !f.pressure && !f.paused && f.epoch.scoring.IsZero() && seq >= f.scoreFrom {
-		f.epoch.scoring = now
+		f.epoch.scoring, f.epoch.interval = now, now
 	}
 	f.broadcast()
 }
@@ -303,8 +343,30 @@ func (f *rawFeedback) interrupt(reason string, now time.Time) {
 	f.hold(reason, now)
 }
 func (f *rawFeedback) hold(reason string, now time.Time) {
-	if f.stopped || !f.setup {
+	if f.stopped || !f.setup || f.paused && reason == "quiet" {
 		return
+	}
+	e := &f.epoch
+	if reason == "quiet" && !f.paused && f.state == "baseline" && f.horizon == f.incumbent && !f.demand.IsZero() {
+		until := f.demand.Add(20 * time.Second)
+		if end := e.began.Add(90 * time.Second); end.Before(until) {
+			until = end
+		}
+		if now.Before(until) && e.n <= len(e.waits)-4 {
+			f.paused, f.retainUntil = true, until
+			if e.oldSizeClass == 0 && e.n >= 4 {
+				e.oldSizeClass = feedbackSizeClass(e.n, e.large)
+			}
+			e.gap = e.interval
+			if e.gap.IsZero() {
+				e.gap = now
+			}
+			e.interval = time.Time{}
+			e.pending = feedbackInterval{}
+			f.emit("hold", reason, now)
+			f.broadcast()
+			return
+		}
 	}
 	wasSettled := f.state == "settled" && f.fixed < 0
 	if reason == "pressure" {
@@ -313,7 +375,7 @@ func (f *rawFeedback) hold(reason string, now time.Time) {
 		}
 		f.pressure = true
 		f.incumbent, f.trial = stockHorizon, 4
-	} else if f.paused {
+	} else if f.paused && f.retainUntil.IsZero() && (reason != "error" || f.incumbent == stockHorizon) {
 		return
 	}
 	if reason == "error" {
@@ -327,6 +389,9 @@ func (f *rawFeedback) hold(reason string, now time.Time) {
 	if f.fixed >= 0 && reason != "pressure" && reason != "error" {
 		f.horizon = f.fixed
 	}
+	e.interval = time.Time{}
+	e.pending = feedbackInterval{}
+	f.retainUntil = time.Time{}
 	f.emit("hold", reason, now)
 	f.arm("cold", f.horizon, now, true)
 	f.paused = true
@@ -335,6 +400,9 @@ func (f *rawFeedback) list(v *rawView, now time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if v.gone || v.ended {
+		f.retainUntil = time.Time{}
+		f.epoch.interval = time.Time{}
+		f.epoch.pending = feedbackInterval{}
 		f.stopped = true
 		f.broadcast()
 		return
@@ -387,6 +455,9 @@ func (f *rawFeedback) supervise(ctx context.Context) {
 	}
 }
 func (f *rawFeedback) deadline() (time.Time, string) {
+	if !f.stopped && !f.retainUntil.IsZero() {
+		return f.retainUntil, "retention_expired"
+	}
 	if !f.setup || f.paused || f.stopped {
 		return time.Time{}, ""
 	}
@@ -430,6 +501,9 @@ func (f *rawFeedback) stop() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.epoch.began.IsZero() {
+		f.epoch.pending = feedbackInterval{}
+		f.epoch.interval = time.Time{}
+		f.retainUntil = time.Time{}
 		f.emit("hold", "close", time.Now())
 	}
 	f.stopped = true
@@ -444,9 +518,10 @@ func (f *rawFeedback) dispatch(seq int64, attempt int) bool {
 	if attempt > 1 {
 		f.hold("error", time.Now())
 	}
-	if !f.epoch.scoring.IsZero() {
-		f.epoch.starts++
-	} else {
+	f.totalStarts++
+	if !f.epoch.interval.IsZero() {
+		f.epoch.pending.starts++
+	} else if !f.paused && f.epoch.scoring.IsZero() {
 		f.epoch.washStarts++
 	}
 	file := f.stream.view.Load().files[f.stream.slot(f.stream.local.peer(), seq).key]
@@ -481,14 +556,14 @@ func (f *rawFeedback) repeat(ctx context.Context, job *rawWindowJob) error {
 		listed := file != nil && file.Description == dataTag(job.seq)
 		can := f.setup && !f.pressure && !f.stopped && !active && rank > 0 && !listed && !v.ended && !v.gone
 		park := can && f.horizon != stockHorizon && rank > f.horizon
-		if first && can && !f.epoch.scoring.IsZero() {
-			f.epoch.stale++
-			f.epoch.eligible++
+		if first && can && !f.epoch.interval.IsZero() {
+			f.epoch.pending.stale++
+			f.epoch.pending.eligible++
 			if (f.incumbent == stockHorizon || rank <= f.incumbent) != (f.trial == stockHorizon || rank <= f.trial) {
-				f.epoch.diff++
+				f.epoch.pending.diff++
 			}
 			if park {
-				f.epoch.held++
+				f.epoch.pending.held++
 			}
 		}
 		ch := f.wake
@@ -510,14 +585,34 @@ func (f *rawFeedback) repeat(ctx context.Context, job *rawWindowJob) error {
 func (f *rawFeedback) ordered(seq int64, size int, now time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.check(now)
 	f.demandAt(now)
 	if f.stream.store.recovery.Load() != nil {
 		f.hold("pressure", now)
 	}
-	if f.paused || f.stopped || f.epoch.scoring.IsZero() || seq < f.scoreFrom {
+	e := &f.epoch
+	if !f.retainUntil.IsZero() && !f.stopped {
+		// The first ordered output proves that service resumed. Its latency,
+		// bytes, starts and preceding quiet all belong outside the score.
+		e.quiet += now.Sub(e.gap)
+		e.gap = time.Time{}
+		f.paused, f.retainUntil = false, time.Time{}
+		e.wakes++
+		if seq >= f.scoreFrom {
+			if e.scoring.IsZero() {
+				e.scoring = now
+			}
+			e.interval = now
+		}
+		f.emit("trial", "continued", now)
+		f.broadcast()
 		return
 	}
-	e := &f.epoch
+	if f.paused || f.stopped || e.interval.IsZero() || seq < f.scoreFrom {
+		return
+	}
+	f.scoredStarts += uint64(e.pending.starts)
+	e.commitInterval(now)
 	p := f.point(seq)
 	e.headWaits[e.n] = max(0, p.ready.Sub(f.promoted))
 	e.n++
@@ -538,11 +633,34 @@ func (f *rawFeedback) ordered(seq int64, size int, now time.Time) {
 		}
 		e.known++
 	}
-	if e.n >= 12 && e.known >= 8 && e.eligible >= 8 && (f.state != "candidate" || e.diff > 0 && e.held > 0) {
+	if e.oldSizeClass != 0 {
+		e.postN++
+		if size >= 64<<10 {
+			e.postLarge++
+		}
+		if e.postN >= 4 {
+			if cls := feedbackSizeClass(e.postN, e.postLarge); cls == -e.oldSizeClass {
+				f.emit("hold", "changed_mix", now)
+				f.arm("baseline", f.incumbent, now, false)
+				return
+			}
+			e.oldSizeClass, e.postN, e.postLarge = 0, 0, 0
+		}
+	}
+	if e.oldSizeClass == 0 && e.n >= 12 && e.known >= 8 && e.eligible >= 8 && (f.state != "candidate" || e.diff > 0 && e.held > 0) {
 		f.finish(now)
 	} else if e.n == len(e.waits) {
 		f.hold("timeout", now)
 	}
+}
+func feedbackSizeClass(n, large int) int {
+	if large*5 >= 4*n {
+		return 1
+	}
+	if (n-large)*5 >= 4*n {
+		return -1
+	}
+	return 0
 }
 func nextHorizon(d int) int {
 	switch d {
@@ -558,7 +676,7 @@ func nextHorizon(d int) int {
 	return -1
 }
 func (f *rawFeedback) finish(now time.Time) {
-	s := f.epoch.score(now)
+	s := f.epoch.score()
 	f.emit("epoch", "measured", now)
 	if f.mode == "observe" || f.fixed >= 0 {
 		f.arm(f.state, f.horizon, now, false)
