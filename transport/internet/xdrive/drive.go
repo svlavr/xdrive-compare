@@ -30,7 +30,7 @@ const (
 	driveMaxAttempts    = 8
 	driveTimeout        = time.Minute
 	driveReconnectGrace = 45 * time.Second
-	driveRequestSpacing = time.Second / 8 // Per process, including setup, discovery, retries and cleanup.
+	driveRequestSpacing = time.Second / 80 // Per process, including setup, discovery, retries and cleanup.
 	driveInitialBackoff = 200 * time.Millisecond
 	driveMaxBackoff     = 8 * time.Second
 	cleanupRetryDelay   = 2 * time.Second
