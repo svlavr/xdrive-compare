@@ -187,12 +187,26 @@ type driveToken struct {
 	expires     time.Time
 }
 
-func (s *driveStorage) refreshToken(ctx context.Context, token *driveToken) error {
+func (s *driveStorage) refreshToken(ctx context.Context, token *driveToken) (refreshErr error) {
 	ctx = context.WithValue(ctx, mediaReadKey{}, (*mediaRead)(nil)) // A stalled media GET cannot shorten an OAuth POST.
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://oauth2.googleapis.com/token", strings.NewReader(s.tokenForm))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
+	var requestID uint64
+	started := time.Now()
+	if log.GetSeverity() >= log.Severity_Debug {
+		requestID = driveRequestID.Add(1)
+		driveEvent(ctx, "", "", "http_dispatch", " rid=", requestID, " kind=oauth_refresh op=- method=POST lane=oauth recovery=false attempt=1")
+	}
 	resp, err := s.tokenClient.Do(req)
+	if requestID != 0 {
+		returned := time.Now()
+		status, proto := driveResponseInfo(resp)
+		defer func() {
+			driveEvent(ctx, "", "", "http", " rid=", requestID, " kind=oauth_refresh op=- method=POST lane=oauth recovery=false attempt=1",
+				" status=", status, " headers=", returned.Sub(started), " consume=", time.Since(returned), " ok=", refreshErr == nil, " proto=", proto, " reason=-")
+		}()
+	}
 	if err != nil {
 		return tokenRetry{errors.New("failed to refresh the access token").Base(err)}
 	}
@@ -423,6 +437,48 @@ func driveEvent(ctx context.Context, slot, publication, stage string, fields ...
 	}
 }
 
+var driveRequestID atomic.Uint64 // Unique within one Xray process. Debug traces only.
+
+func driveResponseInfo(resp *http.Response) (int, string) {
+	if resp == nil {
+		return 0, "-"
+	}
+	return resp.StatusCode, resp.Proto
+}
+
+func driveRequestKind(req *http.Request, resumable, streaming, body bool) string {
+	switch req.Method {
+	case http.MethodGet:
+		switch {
+		case streaming:
+			return "media_get"
+		case req.URL.Path == "/drive/v3/files":
+			return "list"
+		case req.URL.Path == "/drive/v3/files/generateIds":
+			return "generate_ids"
+		default:
+			return "metadata_get"
+		}
+	case http.MethodPost:
+		return "insert"
+	case http.MethodPatch:
+		if resumable {
+			return "resumable_init"
+		}
+		return "update"
+	case http.MethodPut:
+		if resumable {
+			if body {
+				return "resumable_data"
+			}
+			return "resumable_status"
+		}
+	case http.MethodDelete:
+		return "delete"
+	}
+	return "other"
+}
+
 func traceDrive(ctx context.Context, slot, publication, op string) context.Context {
 	if log.GetSeverity() < log.Severity_Debug {
 		return ctx
@@ -539,25 +595,33 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 			*createAttempts -= 1
 		}
 		dispatched = true
-		if tracing && (upload != nil || trace.op == "upload" || trace.op == "setup" || trace.op == "window_get") {
-			driveEvent(ctx, trace.slot, trace.publication, "http_dispatch", " op=", trace.op, " method=", method,
-				" attempt=", attempt, " admit=", dispatch.Sub(queued))
+		var requestID uint64
+		var kind, laneName string
+		reason := "-"
+		if log.GetSeverity() >= log.Severity_Debug {
+			requestID = driveRequestID.Add(1)
+			kind = driveRequestKind(req, upload != nil, stream != nil, len(body) != 0)
+			laneName = "metadata"
+			switch permit {
+			case s.headMedia:
+				laneName = "head"
+			case s.windowGets:
+				laneName = "window"
+			case s.permits[mediaLane]:
+				laneName = "media"
+			}
+			driveEvent(ctx, trace.slot, trace.publication, "http_dispatch", " rid=", requestID, " kind=", kind, " op=", cmp.Or(trace.op, "-"),
+				" method=", method, " lane=", laneName, " recovery=", turn != nil, " attempt=", attempt, " admit=", dispatch.Sub(queued))
 		}
 		resp, err := s.clients[lane].Do(req)
-		if tracing {
+		if requestID != 0 {
 			returned := time.Now()
-			status := 0
-			proto := "-"
-			if resp != nil {
-				status = resp.StatusCode
-				proto = resp.Proto
-			}
+			status, proto := driveResponseInfo(resp)
 			defer func() {
-				if trace.op != "list" && trace.op != "setup" || sendErr != nil || time.Since(queued) >= time.Second {
-					driveEvent(ctx, trace.slot, trace.publication, "http", " op=", trace.op, " method=", method, " attempt=", attempt,
-						" status=", status, " admit=", dispatch.Sub(queued), " headers=", returned.Sub(dispatch),
-						" consume=", time.Since(returned), " ok=", sendErr == nil, " proto=", proto)
-				}
+				driveEvent(ctx, trace.slot, trace.publication, "http", " rid=", requestID, " kind=", kind, " op=", cmp.Or(trace.op, "-"),
+					" method=", method, " lane=", laneName, " recovery=", turn != nil, " attempt=", attempt, " status=", status,
+					" admit=", dispatch.Sub(queued), " headers=", returned.Sub(dispatch), " consume=", time.Since(returned),
+					" ok=", sendErr == nil, " proto=", proto, " reason=", reason)
 			}()
 		}
 		if err != nil {
@@ -595,9 +659,10 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 		}
 		detail, bodyErr := readAdapterBody(resp.Body, 8192)
 		if status == http.StatusForbidden && bodyErr == nil {
-			if reason := quotaReason(detail); reason != "" {
+			if quota := quotaReason(detail); quota != "" {
+				reason = quota
 				s.delayRequests(resp.Header)
-				return true, fmt.Errorf("Drive %s: HTTP 403: %s", method, reason)
+				return true, fmt.Errorf("Drive %s: HTTP 403: %s", method, quota)
 			}
 		}
 		switch status {
@@ -656,7 +721,7 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 			}
 			return data, err
 		}
-		errors.LogDebug(ctx, "xdrive request retry ", method, " attempt ", attempt+1, " err ", err)
+		errors.LogDebug(ctx, "xdrive request retry ", method, " attempt ", attempt+1)
 		if err := sleepContext(ctx, jitter(min(driveMaxBackoff, driveInitialBackoff<<(attempt-1)))); err != nil {
 			return data, err
 		}
