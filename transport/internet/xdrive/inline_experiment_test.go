@@ -145,3 +145,17 @@ func TestInlineSlotReuseNeedsExactAckAndCompletedWrite(t *testing.T) {
 	close(p.done)
 	step("read:1", 1)
 }
+
+func TestInlineFourKiBCutoff(t *testing.T) {
+	for _, size := range []int{4096, 4097, 14 << 10} {
+		want := bytes.Repeat([]byte{0x78}, size)
+		got, err := readInline(testInlineDescription("101", want), "101")
+		if size == 4096 {
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("4 KiB publication was not accepted: %v", err)
+			}
+		} else if err == nil || got != nil {
+			t.Fatalf("accepted %d bytes, above the 4 KiB cutoff", size)
+		}
+	}
+}
