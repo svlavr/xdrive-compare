@@ -480,7 +480,11 @@ func (r *slotReader) run() {
 				n, err := strconv.ParseInt(number, 10, 64)
 				return err == nil && n > j.seq && r.id(n) == r.id(j.seq) && slices.Contains([]string{"D", "E", "F", "READ"}, kind)
 			}
-			err := r.store.writeFile(r.ctx, r.id(j.seq), "", fmt.Sprintf("READ:%d", j.seq), frameBody('R', j.seq, nil), covered)
+			var body []byte
+			if j.kind != 'E' {
+				body = frameBody('R', j.seq, nil)
+			} // An EMPTY frame already has a marker-sized media body.
+			err := r.store.writeFile(r.ctx, r.id(j.seq), "", fmt.Sprintf("READ:%d", j.seq), body, covered)
 			r.failOn(err)
 			return err
 		})
