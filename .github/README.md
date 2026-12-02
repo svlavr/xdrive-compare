@@ -1,24 +1,16 @@
 # XDrive Compare
 
-В этом проекте сравниваются версии транспорта XDrive и экспериментальные изменения. В отчётах указаны версия кода, условия испытаний и полученные результаты.
+XDrive Compare is an experimental Xray-core fork for comparing XDrive transport versions and changes. The reports document the exact code revision, test conditions, and measured results.
 
-## Ветки и PR
+## Branches and pull requests
 
-**Ветка** — отдельная линия изменений кода. `main` — основная ветка проекта с общим архивом отчётов. Ветки `base/...` фиксируют исходные версии для сравнения, а `exp/...` содержат экспериментальные варианты. Переключатель веток находится над списком файлов на вкладке **Code**.
+**A branch** is a separate line of code changes. `main` is the default branch and holds the shared report archive. Branches named `base/...` record baseline versions for comparison, and `exp/...` branches contain experimental variants. Use the branch selector above the file list on the **Code** tab.
 
-**PR (pull request)** — запрос на добавление изменений из одной ветки в другую. В этом проекте PR также служат записями об отдельных экспериментах. Во вкладке **Conversation** смотрите описание и ссылки на замеры, а во вкладке **Files changed** — изменения в файлах. [Список PR](https://github.com/svlavr/xdrive-compare/pulls)
+**A pull request (PR)** proposes merging changes from one branch into another. Here, PRs also document individual experiments. Open **Conversation** for the experiment description and links to measurements, and **Files changed** to see what changed. [Browse experiment PRs](https://github.com/svlavr/xdrive-compare/pulls)
 
-## Где смотреть результаты
+## Where to find results
 
-- **Сравнение версий и графики** — [полный отчёт на русском](../reports/xdrive/ru/overview.md) · [English report](../reports/xdrive/en/overview.md).
-- **Результаты конкретной сборки или эксперимента** — [указатель отчётов по сборкам](../reports/xdrive/ru/README.md#отчёты-по-базам) со ссылками на отдельные варианты и их PR.
-- **Данные отдельных прогонов** — [реестр запусков (CSV)](../reports/xdrive/data/runs.csv) и [остальные таблицы измерений](../reports/xdrive/data/).
-- **Браузерные замеры Chrome для `.132`** — [PR #50 с результатами и ссылками на отчёты](https://github.com/svlavr/xdrive-compare/pull/50).
-
-## English
-
-XDrive Compare is an experimental Xray-core fork for comparing tested changes to XDrive. A **branch** is a separate line of code changes. `main` holds the shared report archive, `base/...` records baselines, and `exp/...` holds experimental variants. Use the branch selector on the **Code** tab.
-
-A **pull request (PR)** proposes merging one branch into another. Here, PRs also document individual experiments. Open **Conversation** for the experiment description and measurements, and **Files changed** for the diff. [Experiment PRs](https://github.com/svlavr/xdrive-compare/pulls)
-
-[Full report](../reports/xdrive/en/overview.md) · [Build reports](../reports/xdrive/en/README.md) · [Run ledger (CSV)](../reports/xdrive/data/runs.csv) · [`.132` Chrome measurements](https://github.com/svlavr/xdrive-compare/pull/50)
+- Compare versions and see the charts in the [full English report](../reports/xdrive/en/overview.md) or the [full Russian report](../reports/xdrive/ru/overview.md).
+- Find measurements for a specific version or experiment under [baseline and family reports](../reports/xdrive/en/README.md#baseline-and-family-reports) or [tested builds and PRs](../reports/xdrive/en/README.md#tested-builds-and-prs).
+- Find individual test runs in the [run ledger (CSV)](../reports/xdrive/data/runs.csv) and related measurements in the [data directory](../reports/xdrive/data/).
+- Find the `.132` Chrome measurements and build reports in [PR #50](https://github.com/svlavr/xdrive-compare/pull/50).
