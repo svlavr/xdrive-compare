@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	slotMagic        = "XDRVGET1"
-	slotHeader       = 64
+	slotMagic        = "XDRVCRC1"
+	slotHeader       = 29
 	slotBlock        = 16 << 10
 	slotMaxFrame     = 2 << 20
 	slotByteWindow   = 96 << 20
@@ -132,7 +132,7 @@ func (d slotDirection) remaining(last time.Time) time.Duration {
 func wireSize(size int) int { return size + max(1, (size+slotBlock-1)/slotBlock)*slotHeader }
 
 // Every block, including the first block of a resumed range, identifies its
-// generation and byte offset. IDLE, EMPTY, READ and FIN occupy exactly 64 bytes.
+// generation and byte offset. IDLE, EMPTY, READ and FIN occupy only the block header.
 func frameBody(kind byte, seq int64, payload []byte) []byte {
 	wire := make([]byte, wireSize(len(payload)))
 	for offset, pos := 0, 0; pos < len(wire); {
