@@ -26,7 +26,7 @@ import (
 const (
 	// Experimental marker: stock peers cannot consume inline descriptions.
 	rawProtocol     = "XDRVRAW2I"
-	rawInlineMax    = 14 << 10
+	rawInlineMax    = 4 << 10
 	rawProbeInline  = true
 	rawTick         = 100 * time.Millisecond
 	rawSlots        = 100
