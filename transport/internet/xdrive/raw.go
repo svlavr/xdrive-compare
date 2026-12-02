@@ -769,14 +769,10 @@ func (s *rawStream) read(first *driveFile) {
 	defer clears.Wait()
 	defer cancel()
 	jobs := make(chan *rawRead, rawReadAhead-1)
-	budget := time.NewTicker(rawTick)
-	defer budget.Stop()
 	reads.Go(func() {
 		defer close(jobs)
 		var known [rawSlots]string
 		var direct bool
-		// A job may probe once its predecessor one probe window back has drained.
-		predecessors := make([]<-chan struct{}, min(4, max(1, cap(s.store.permits[mediaLane])/4)))
 		if first != nil {
 			known[0] = first.ID
 			if sleepContext(ctx, 2*rawTick) != nil {
@@ -815,20 +811,10 @@ func (s *rawStream) read(first *driveFile) {
 					known[i] = f.ID
 					jobCtx, stop := context.WithCancel(ctx)
 					j := &rawRead{slot: f, seq: n, label: label, cancel: stop, data: make(chan []byte, rawMaxFile/rawChunk+1), head: make(chan struct{}), selected: time.Now()}
-					index := n % int64(len(predecessors))
-					after := predecessors[index]
-					predecessors[index] = jobCtx.Done()
-					if direct && !j.matches(f) {
+					if direct && rawProbeInline && !j.matches(f) {
 						result := make(chan rawPrefix, 1)
 						j.direct = result
-						if rawProbeInline {
-							reads.Go(func() { s.probeInline(jobCtx, j, result) })
-						}
-						reads.Go(func() {
-							if after == nil || waitContext(jobCtx, after) == nil {
-								s.probeSlot(jobCtx, j, result, budget.C)
-							}
-						})
+						reads.Go(func() { s.probeInline(jobCtx, j, result) })
 					}
 					if sendUntil(ctx, jobs, j, nil, nil) != nil {
 						j.cancel()
