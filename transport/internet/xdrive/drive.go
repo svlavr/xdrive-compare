@@ -867,7 +867,7 @@ func (s *driveStorage) commitReservedSetup(ctx context.Context, target, contentT
 }
 
 const (
-	driveUploadMinSize        = 256 << 10
+	driveUploadMinSize        = rawMinFile + 1
 	driveUploadAttemptTimeout = 12 * time.Second
 	driveUploadMaxSteps       = 8
 )
