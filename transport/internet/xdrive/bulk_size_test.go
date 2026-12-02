@@ -38,7 +38,7 @@ func bulkWriterFixture(t *testing.T, mode string) *slotWriter {
 }
 func TestBulkDefaultAndBounds(t *testing.T) {
 	for _, name := range []string{"", "stock", "unknown"} {
-		if w := bulkWriterFixture(t, name); w.bulk != nil || w.bulkPlan(time.Now()).target != w.frame {
+		if w := bulkWriterFixture(t, name); w.bulk != nil || w.bulkPlan(time.Now(), 0).target != w.frame {
 			t.Fatal(name)
 		}
 	}
@@ -58,8 +58,12 @@ func TestBulkClosedLoop(t *testing.T) {
 	now := time.Now()
 	arm := func(gap time.Duration) {
 		t.Helper()
-		for i := 0; i < 5; i++ {
-			plan := w.bulkPlan(now)
+		count := 5
+		if a.state == "base" {
+			count = 9
+		}
+		for i := 0; i < count; i++ {
+			plan := w.bulkPlan(now, 0)
 			a.assigned(next, plan.target, plan, now)
 			now = now.Add(gap)
 			a.credit(next-1, next, now)
@@ -93,18 +97,25 @@ func TestBulkClosedLoop(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		arm(time.Second / 2)
 	}
+	if a.state != "settled" || a.chosen != 75 {
+		t.Fatal("retried rejected 50% in same native band", a.state, a.chosen)
+	}
+	w.frame = 3300 << 10
+	for i := 0; i < 11 && a.state == "settled"; i++ {
+		arm(time.Second / 2)
+	}
 	if a.state != "base" || a.chosen != 100 {
-		t.Fatal("missing bounded recheck", a.state, a.chosen)
+		t.Fatal("changed stable band failed to reopen", a.state, a.chosen)
 	}
 }
 func TestBulkMixedAndPressure(t *testing.T) {
 	w := bulkWriterFixture(t, "auto")
 	a := w.bulk
 	now := time.Now()
-	old := w.bulkPlan(now)
+	old := w.bulkPlan(now, 0)
 	a.assigned(0, old.target, old, now)
 	a.enter("trial", 75, now)
-	p := w.bulkPlan(now)
+	p := w.bulkPlan(now, 0)
 	a.assigned(1, p.target, p, now)
 	a.credit(-1, 1, now)
 	if !a.lastCredit.IsZero() || a.sample.frames != 0 {
@@ -124,7 +135,7 @@ func TestBulkMixedAndPressure(t *testing.T) {
 		t.Fatal("partial offer counted")
 	}
 	w.store.coolUntil = now.Add(time.Minute)
-	p = w.bulkPlan(now.Add(2 * time.Second))
+	p = w.bulkPlan(now.Add(2*time.Second), 0)
 	if p.target != w.frame || a.chosen != 100 || a.state != "base" {
 		t.Fatal("cooldown kept smaller size")
 	}
@@ -138,7 +149,7 @@ func TestBulkGatherCreditAndPhysicalFence(t *testing.T) {
 	a := w.bulk
 	now := time.Now()
 	a.enter("trial", 75, now)
-	p := w.bulkPlan(now)
+	p := w.bulkPlan(now, 0)
 	buf := bytes.Repeat([]byte{9}, w.frame)
 	chunk, rest := w.gather(buf, &p)
 	if len(chunk) != 3<<20 || len(rest) != 1<<20 || !bytes.Equal(append(bytes.Clone(chunk), rest...), buf) {
@@ -197,7 +208,7 @@ func TestBulkShortFlush(t *testing.T) {
 	w.bulk.enter("trial", 75, time.Now())
 	w.flushInterval = time.Second
 	w.input <- []byte("short")
-	p := w.bulkPlan(time.Now())
+	p := w.bulkPlan(time.Now(), 0)
 	done := make(chan []byte, 1)
 	go func() { v, _ := w.gather(nil, &p); done <- v }()
 	select {
@@ -275,7 +286,7 @@ func TestBulkUnrepresentableTrialKeepsIncumbent(t *testing.T) {
 			pct = 50
 		}
 		a.enter(state, pct, now)
-		p := w.bulkPlan(now)
+		p := w.bulkPlan(now, 0)
 		if p.target != 1152<<10 || p.pct != 75 || a.comparable(p) {
 			t.Fatalf("%s produced false comparison %+v", state, p)
 		}
@@ -287,7 +298,7 @@ func TestBulkUnrepresentableTrialKeepsIncumbent(t *testing.T) {
 	}
 	w.frame = 4 << 20
 	a.enter("trial", 50, now)
-	p := w.bulkPlan(now)
+	p := w.bulkPlan(now, 0)
 	if p.target != 2<<20 || p.pct != 50 || !a.comparable(p) {
 		t.Fatal("real 50% trial rejected", p)
 	}
@@ -310,7 +321,7 @@ func TestBulkCreditRetainsRepresentableIncumbentUntilQuiet(t *testing.T) {
 	a.incumbent, a.trial = 75, 50
 	a.enter("trial", 50, now)
 	for seq := int64(0); seq < 12; seq++ {
-		p := w.bulkPlan(now)
+		p := w.bulkPlan(now, 0)
 		if p.pct != 75 || p.target != 1152<<10 {
 			t.Fatal("lost representable incumbent", seq, p)
 		}
@@ -327,10 +338,184 @@ func TestBulkCreditRetainsRepresentableIncumbentUntilQuiet(t *testing.T) {
 	if a.fallbackCredits != 12 || a.fallbackFrames != 12 {
 		t.Fatal("actual fallback cohorts", a.fallbackCredits, a.fallbackFrames)
 	}
-	if p := w.bulkPlan(now.Add(9 * time.Second)); p.target != 1152<<10 {
+	if p := w.bulkPlan(now.Add(9*time.Second), 0); p.target != 1152<<10 {
 		t.Fatal("early idle reset")
 	}
-	if p := w.bulkPlan(now.Add(10 * time.Second)); p.target != w.frame || a.chosen != 100 || a.state != "base" {
+	if p := w.bulkPlan(now.Add(10*time.Second), 0); p.target != w.frame || a.chosen != 100 || a.state != "base" {
 		t.Fatal("genuine quiet failed to reset", a.state, p)
+	}
+}
+
+func TestNativeBandAndMinimumLeftControl(t *testing.T) {
+	if !(nativeBand{2_000_000, 2_300_000}).stable() || (nativeBand{2_000_000, 2_300_001}).stable() {
+		t.Fatal("15 percent boundary")
+	}
+	w := bulkWriterFixture(t, "auto")
+	a := w.bulk
+	now := time.Now()
+	seq := int64(0)
+	batch := func(count, native int) {
+		w.frame = native
+		first := seq
+		for range count {
+			p := w.bulkPlan(now, 0)
+			a.assigned(seq, p.target, p, now)
+			seq++
+		}
+		now = now.Add(time.Second)
+		a.credit(first-1, seq-1, now)
+	}
+	batch(1, 2_000_000)
+	batch(4, 2_300_000)
+	batch(4, 2_000_000)
+	if a.state != "base" || a.sample.frames != 8 || a.sample.credits != 2 {
+		t.Fatal("two advances qualified", a.state, a.sample)
+	}
+	batch(1, 2_000_000)
+	if a.state != "trial" || a.anchor.low != 2_000_000 || a.anchor.high != 2_300_000 {
+		t.Fatal("8+ stable left control never qualified", a.state, a.anchor)
+	}
+	// A full frame at a changed native cap must be gathered at the incumbent
+	// target before any new candidate slice has been sealed.
+	w.frame = 4 << 20
+	p := w.bulkPlan(now, w.frame)
+	chunk, _ := w.gather(make([]byte, w.frame), &p)
+	if a.state != "base" || p.pct != 100 || len(chunk) != w.frame || a.bandResets != 1 {
+		t.Fatal("out-of-band trial escaped", a.state, p, len(chunk))
+	}
+}
+func TestNativeBandResetsIncompleteAndConfirm(t *testing.T) {
+	w := bulkWriterFixture(t, "auto")
+	a := w.bulk
+	now := time.Now()
+	seq := int64(0)
+	advance := func(native int) {
+		w.frame = native
+		p := w.bulkPlan(now, 0)
+		a.assigned(seq, p.target, p, now)
+		now = now.Add(time.Second)
+		a.credit(seq-1, seq, now)
+		seq++
+	}
+	for range 8 {
+		advance(2 << 20)
+	}
+	if a.state != "base" || a.sample.frames != 7 {
+		t.Fatal("short left control entered trial")
+	}
+	advance(3 << 20)
+	if a.state != "base" || a.sample.frames != 0 || a.sample.band.low != 3<<20 {
+		t.Fatal("old band credited after jump", a.sample)
+	}
+	for range 8 {
+		advance(3 << 20)
+	}
+	generation := a.generation
+	if a.state != "trial" {
+		t.Fatal(a.state)
+	}
+	for range 5 {
+		advance(3 << 20)
+	}
+	if a.state != "confirm" {
+		t.Fatal("challenger not measured", a.state)
+	}
+	w.frame = 4 << 20
+	p := w.bulkPlan(now, 0)
+	if a.state != "base" || p.pct != 100 || a.generation == generation {
+		t.Fatal("mismatched second bookend survived", a.state)
+	}
+	a.assigned(seq, 3<<20, bulkPlan{pct: 75, generation: generation, native: 4 << 20, target: 3 << 20}, now)
+	a.credit(seq-1, seq, now)
+	if a.sample.frames != 0 || !a.lastCredit.IsZero() {
+		t.Fatal("retired old candidate charged to fresh baseline")
+	}
+}
+func TestBulkActualIdleAndBlockedDeadline(t *testing.T) {
+	for _, kind := range []string{"outstanding", "buffered", "partial", "idle"} {
+		t.Run(kind, func(t *testing.T) {
+			w := bulkWriterFixture(t, "auto")
+			a := w.bulk
+			t0 := time.Now()
+			a.enter("trial", 75, t0)
+			a.anchor = nativeBand{w.frame, w.frame}
+			a.lastOffer = t0
+			buffered := 0
+			switch kind {
+			case "outstanding":
+				w.mediaSent, w.mediaAcked = 4<<20, 1<<20
+			case "buffered":
+				buffered = 2 << 20
+			case "partial":
+				p := w.bulkPlan(t0, 0)
+				a.assigned(1, 64<<10, p, t0.Add(9*time.Second))
+			}
+			p := w.bulkPlan(t0.Add(11*time.Second), buffered)
+			if kind == "idle" {
+				if a.state != "base" || p.pct != 100 {
+					t.Fatal("true idle kept trial")
+				}
+				return
+			}
+			if a.state != "trial" || p.pct != 75 {
+				t.Fatal("active media mistaken for quiet", kind, a.state)
+			}
+			if kind == "partial" {
+				return
+			}
+			w.bulkPlan(t0.Add(12*time.Second), buffered)
+			if a.busyGaps != 1 {
+				t.Fatal("busy interval was missed or counted twice", a.busyGaps)
+			}
+			p = w.bulkPlan(t0.Add(45*time.Second), buffered)
+			if a.state != "base" || p.pct != 100 {
+				t.Fatal("busy state suppressed absolute timeout")
+			}
+		})
+	}
+}
+
+func TestBulkFinalConfirmCreditUsesReturnedNativeRate(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		rate, wantPct int
+	}{{"same band", 4 << 20, 75}, {"changed band", 2 << 20, 100}} {
+		t.Run(test.name, func(t *testing.T) {
+			w := bulkWriterFixture(t, "auto")
+			a := w.bulk
+			now := time.Now()
+			const native = 4 << 20
+			a.enter("confirm", 100, now)
+			a.anchor = nativeBand{native, native}
+			a.base = bulkSample{frames: 8, credits: 4, bytes: 8 * native, native: 8 * native, elapsed: 8 * time.Second, worst: time.Second, band: a.anchor}
+			a.test = bulkSample{frames: 4, credits: 3, bytes: 4 * (3 << 20), native: 4 * native, elapsed: 1500 * time.Millisecond, worst: 500 * time.Millisecond, band: a.anchor}
+			a.sample = bulkSample{frames: 3, credits: 2, bytes: 3 * native, native: 3 * native, elapsed: 3 * time.Second, worst: time.Second, band: a.anchor}
+			a.lastCredit = now.Add(-time.Second)
+			w.next = 4
+			w.acked.Store(2)
+			w.mediaSent = 4 * native
+			w.mediaAcked = 3 * native
+			w.window = native
+			w.through[3] = 4 * native
+			a.assigned(3, native, w.bulkPlan(now, native), now)
+			var calls int
+			w.store.clients[priorityLane] = &http.Client{Transport: bulkTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method != "GET" || !strings.HasSuffix(r.URL.Path, "/water") {
+					return nil, fmt.Errorf("wrong watermark request")
+				}
+				body := fmt.Sprintf(`{"description":"{\"s\":3,\"r\":%d}"}`, test.rate)
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			if !w.waitCredit(native) || calls != 1 || w.acked.Load() != 3 || w.mediaAcked != 4*native || w.frame != test.rate {
+				t.Fatal("native cumulative credit or rate lost", calls, w.frame, w.mediaAcked)
+			}
+			if a.chosen != test.wantPct || a.incumbent != test.wantPct || a.state != "base" {
+				t.Fatal("final confirming credit decided on stale native rate", a.chosen, a.incumbent, a.state)
+			}
+			if test.wantPct == 100 && (a.bandResets != 1 || a.sample.frames != 0 || !a.lastCredit.IsZero()) {
+				t.Fatal("out-of-band credit scored", a.bandResets, a.sample)
+			}
+		})
 	}
 }
