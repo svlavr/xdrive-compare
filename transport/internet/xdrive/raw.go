@@ -347,7 +347,7 @@ func padding() []byte {
 
 // All media changes use the same multipart mutation. A negative receipt creates
 // padding; the only other create is the client's first data publication.
-func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string, data []byte) error {
+func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string, data []byte, reservedID string) error {
 	label := dataTag(seq)
 	f := driveFile{Description: label}
 	var gone func() bool
@@ -357,6 +357,7 @@ func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string
 	switch op {
 	case "setup":
 		label = f.Description
+		f.ID = reservedID
 	case "receipt":
 		gone = s.gone
 	}
@@ -387,6 +388,10 @@ func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string
 }
 
 func (s *rawStream) prepare(parent context.Context) error {
+	ids, err := s.store.reserveSetupIDs(parent, len(s.rawBank)-1)
+	if err != nil {
+		return err
+	}
 	g, ctx := errgroup.WithContext(parent)
 	g.SetLimit(10)
 	warm := make(chan struct{})
@@ -400,8 +405,10 @@ func (s *rawStream) prepare(parent context.Context) error {
 		if n > 4 && (waitContext(ctx, warm) != nil || sleepContext(ctx, rawTick) != nil) {
 			break
 		}
+		id := ids[0]
+		ids = ids[1:] // Only slots created by prepare consume IDs from this batch.
 		g.Go(func() error {
-			err := s.put(ctx, &s.rawBank[n], int64(n/2-rawSlots), "setup", nil)
+			err := s.put(ctx, &s.rawBank[n], int64(n/2-rawSlots), "setup", nil, id)
 			if err == nil {
 				warmed()
 			}
@@ -542,7 +549,7 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 					return err
 				}
 			}
-			err := s.put(ctx, slot, p.seq, "upload", data)
+			err := s.put(ctx, slot, p.seq, "upload", data, "")
 			driveEvent(ctx, slot.key, label, "upload_done", " elapsed=", time.Since(p.at), " ok=", err == nil)
 			if err != nil {
 				return err
@@ -671,7 +678,7 @@ func (s *rawStream) readWindow(ctx context.Context) {
 			label := dataTag(seq)
 			started := time.Now()
 			driveEvent(s.ctx, job.key, label, "receipt_start")
-			err := s.put(s.ctx, job.rawSlot, seq, "receipt", nil)
+			err := s.put(s.ctx, job.rawSlot, seq, "receipt", nil, "")
 			driveEvent(s.ctx, job.key, label, "receipt_done", " elapsed=", time.Since(started), " ok=", err == nil)
 			s.failOn(err)
 			return err

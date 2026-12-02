@@ -440,7 +440,13 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 			_, retry := err.(tokenRetry) // No file request has been sent yet.
 			return retry, err
 		}
-		req, err := http.NewRequestWithContext(ctx, method, target, nil)
+		requestCtx := ctx
+		if ctx.Value(reservedCreateKey{}) != nil {
+			var cancel context.CancelFunc
+			requestCtx, cancel = context.WithTimeout(ctx, setupCreateAttemptTimeout)
+			defer cancel()
+		}
+		req, err := http.NewRequestWithContext(requestCtx, method, target, nil)
 		if err != nil {
 			return false, err
 		}
@@ -459,6 +465,10 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 		}
 		dispatch := time.Now()
 		dispatched = true
+		if tracing && (trace.op == "upload" || trace.op == "setup") {
+			driveEvent(ctx, trace.slot, trace.publication, "http_dispatch", " op=", trace.op, " method=", method,
+				" attempt=", attempt, " admit=", dispatch.Sub(queued))
+		}
 		resp, err := s.clients[lane].Do(req)
 		if tracing {
 			returned := time.Now()
@@ -505,6 +515,10 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 			}
 		}
 		switch status {
+		case http.StatusConflict:
+			if method == http.MethodPost && ctx.Value(reservedCreateKey{}) != nil {
+				return false, errReservedCreateExists
+			}
 		case http.StatusUnauthorized:
 			s.oauth.CompareAndSwap(token, nil) // A late 401 cannot invalidate a newer refresh.
 			unauthorized++
@@ -578,6 +592,9 @@ func (s *driveStorage) commitFile(ctx context.Context, id string, f driveFile, p
 			lane = mediaLane
 		} // Receipts and initial padding do not queue behind bulk uploads.
 		body, typ = multipartBody(md, payload, f.MimeType)
+	}
+	if method == http.MethodPost && f.ID != "" {
+		return s.commitReservedSetup(ctx, target, typ, body, f, covered)
 	}
 	data, err := s.request(ctx, lane, method, target, typ, body, 4096, nil)
 	var reply driveFile
