@@ -36,6 +36,7 @@ const (
 	driveReconnectGrace = 45 * time.Second
 	driveInitialBackoff = 200 * time.Millisecond
 	driveMaxBackoff     = 8 * time.Second
+	driveLookaheadGap   = 125 * time.Millisecond
 	cleanupRetryDelay   = 2 * time.Second
 	cleanupSessionPause = time.Second
 	filesURL            = "https://www.googleapis.com/drive/v3/files"
@@ -91,6 +92,7 @@ type driveShared struct {
 	coolUntil                time.Time
 	coolDelay                time.Duration
 	nextStart                time.Time // Spaced starts only while recovering from quota pressure.
+	nextLookahead            time.Time // Healthy window GET dispatches across sessions of this profile.
 	recovery                 atomic.Pointer[recoveryTurns]
 	tokenLock                chan struct{}
 }
@@ -299,6 +301,43 @@ func (s *driveStorage) startDelay(now time.Time) time.Duration {
 	return 0
 }
 
+func (s *driveStorage) lookaheadDelay(stream *mediaRead, now time.Time, dispatch bool) time.Duration {
+	if stream == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if isClosedChan(stream.head) || s.pressure(now) != 0 {
+		return 0 // The ordered head bypasses this budget. Recovery has its own pacing.
+	}
+	if delay := s.nextLookahead.Sub(now); delay > 0 {
+		return delay
+	}
+	if dispatch {
+		s.nextLookahead = now.Add(driveLookaheadGap)
+	}
+	return 0
+}
+
+func (s *driveStorage) waitLookahead(ctx context.Context, stream *mediaRead) error {
+	for {
+		delay := s.lookaheadDelay(stream, time.Now(), false)
+		if delay == 0 {
+			return ctx.Err()
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-stream.head:
+		case <-ctx.Done():
+		}
+		timer.Stop()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+}
+
 func multipartBody(metadata, data []byte, mediaType string) (net.Buffers, string) {
 	for {
 		boundary := rand.Text()
@@ -357,8 +396,9 @@ func (s *driveStorage) sinceCooldown(last time.Time) time.Duration {
 }
 
 var (
-	errSessionInUse = errors.New("session is live or already being collected")
-	errDriveScope   = errors.New("unexpected Drive slot identity or metadata")
+	errSessionInUse    = errors.New("session is live or already being collected")
+	errDriveScope      = errors.New("unexpected Drive slot identity or metadata")
+	errLookaheadBudget = errors.New("Drive lookahead request start was taken by another waiter")
 )
 
 type driveClock struct{ served, observed time.Time } // Drive and local times at header arrival.
@@ -440,7 +480,13 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 			_, retry := err.(tokenRetry) // No file request has been sent yet.
 			return retry, err
 		}
-		req, err := http.NewRequestWithContext(ctx, method, target, nil)
+		requestCtx := ctx
+		if ctx.Value(reservedCreateKey{}) != nil {
+			var cancel context.CancelFunc
+			requestCtx, cancel = context.WithTimeout(ctx, setupCreateAttemptTimeout)
+			defer cancel()
+		}
+		req, err := http.NewRequestWithContext(requestCtx, method, target, nil)
 		if err != nil {
 			return false, err
 		}
@@ -458,7 +504,14 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 			}
 		}
 		dispatch := time.Now()
+		if s.lookaheadDelay(stream, dispatch, true) > 0 {
+			return false, errLookaheadBudget
+		}
 		dispatched = true
+		if tracing && (trace.op == "upload" || trace.op == "setup" || trace.op == "window_get") {
+			driveEvent(ctx, trace.slot, trace.publication, "http_dispatch", " op=", trace.op, " method=", method,
+				" attempt=", attempt, " admit=", dispatch.Sub(queued))
+		}
 		resp, err := s.clients[lane].Do(req)
 		if tracing {
 			returned := time.Now()
@@ -505,6 +558,10 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 			}
 		}
 		switch status {
+		case http.StatusConflict:
+			if method == http.MethodPost && ctx.Value(reservedCreateKey{}) != nil {
+				return false, errReservedCreateExists
+			}
 		case http.StatusUnauthorized:
 			s.oauth.CompareAndSwap(token, nil) // A late 401 cannot invalidate a newer refresh.
 			unauthorized++
@@ -520,11 +577,23 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 	}
 	for attempt := 1; ; attempt++ {
 		queued := time.Now()
-		permit, turn, err := s.startPermits(ctx, lane, read, stream)
-		if err != nil {
-			return data, err
+		var retry bool
+		var err error
+		for {
+			// Sleep before taking a turn, an HTTP permit or the token lock. Recheck
+			// at dispatch because another tail may start while this one is admitted.
+			if err := s.waitLookahead(ctx, stream); err != nil {
+				return data, err
+			}
+			permit, turn, permitErr := s.startPermits(ctx, lane, read, stream)
+			if permitErr != nil {
+				return data, permitErr
+			}
+			retry, err = send(queued, attempt, permit, turn)
+			if err != errLookaheadBudget {
+				break
+			}
 		}
-		retry, err := send(queued, attempt, permit, turn)
 		if stream != nil && errors.Cause(err) == errStalled {
 			stream.stalled = stream.lane
 			return nil, err // Resume from the first undelivered byte on another connection.
@@ -578,6 +647,9 @@ func (s *driveStorage) commitFile(ctx context.Context, id string, f driveFile, p
 			lane = mediaLane
 		} // Receipts and initial padding do not queue behind bulk uploads.
 		body, typ = multipartBody(md, payload, f.MimeType)
+	}
+	if method == http.MethodPost && f.ID != "" {
+		return s.commitReservedSetup(ctx, target, typ, body, f, covered)
 	}
 	data, err := s.request(ctx, lane, method, target, typ, body, 4096, nil)
 	var reply driveFile
