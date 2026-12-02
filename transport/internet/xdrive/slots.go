@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"net/http"
 	"regexp"
@@ -22,8 +21,8 @@ import (
 )
 
 const (
-	slotMagic        = "XDRVGET1"
-	slotHeader       = 64
+	slotMagic        = "XDRVOBJ1"
+	slotHeader       = 21
 	slotBlock        = 16 << 10
 	slotMaxFrame     = 2 << 20
 	slotByteWindow   = 96 << 20
@@ -36,7 +35,6 @@ var (
 	errWriteStopped = errors.New("write stopped")
 	errSlotPending  = errors.New("slot not published yet")
 	errSlotFrame    = errors.New("invalid media frame")
-	blockCRC        = crc32.MakeTable(crc32.Castagnoli)
 )
 
 type ring struct {
@@ -129,25 +127,14 @@ func (d slotDirection) remaining(last time.Time) time.Duration {
 	return max(slotStallTimeout, d.sessionTTL) - max(0, d.store.sinceCooldown(last))
 }
 
-func wireSize(size int) int { return size + max(1, (size+slotBlock-1)/slotBlock)*slotHeader }
-
-// Every block, including the first block of a resumed range, identifies its
-// generation and byte offset. IDLE, EMPTY, READ and FIN occupy exactly 64 bytes.
+// One object header identifies the generation before any payload can be delivered.
 func frameBody(kind byte, seq int64, payload []byte) []byte {
-	wire := make([]byte, wireSize(len(payload)))
-	for offset, pos := 0, 0; pos < len(wire); {
-		block := payload[offset:min(offset+slotBlock, len(payload))]
-		h := wire[pos : pos+slotHeader]
-		copy(h, slotMagic)
-		h[8] = kind
-		binary.BigEndian.PutUint64(h[9:], uint64(seq))
-		binary.BigEndian.PutUint32(h[17:], uint32(len(payload)))
-		binary.BigEndian.PutUint32(h[21:], uint32(offset))
-		binary.BigEndian.PutUint32(h[25:], crc32.Checksum(block, blockCRC))
-		copy(wire[pos+slotHeader:], block)
-		offset += len(block)
-		pos += slotHeader + len(block)
-	}
+	wire := make([]byte, slotHeader+len(payload))
+	copy(wire, slotMagic)
+	wire[8] = kind
+	binary.BigEndian.PutUint64(wire[9:], uint64(seq))
+	binary.BigEndian.PutUint32(wire[17:], uint32(len(payload)))
+	copy(wire[slotHeader:], payload)
 	return wire
 }
 
@@ -306,71 +293,59 @@ func (r *slotReader) wait()                 { <-r.done }
 func (r *slotReader) Err() error            { return cmp.Or(context.Cause(r.ctx), io.EOF) }
 func (r *slotReader) Wake()                 {} // Predictive reads run independently of local writes.
 
-// pos is the next undelivered payload byte. A 200 fallback may repeat the
-// beginning of the frame; verify those blocks but never emit them again.
-func (r *slotReader) get(ctx context.Context, j *slotRead, read *mediaRead, pos *int, end int, out chan<- []byte) error {
-	start := *pos
-	read.byteRange = ""
-	if end > 0 {
-		read.byteRange = fmt.Sprintf("bytes=%d-%d", start/slotBlock*(slotHeader+slotBlock), wireSize(end)-1)
-		read.size = end - start
-	}
+// Each retry starts at byte zero to identify the generation again, then
+// discards only the payload prefix already accepted from that generation.
+func (r *slotReader) get(ctx context.Context, j *slotRead, read *mediaRead, pos *int) error {
 	issued := time.Now()
+	read.size = j.size
 	read.consume = func(resp *http.Response) error {
-		at := 0
-		switch resp.StatusCode {
-		case http.StatusPartialContent:
-			if end <= 0 || resp.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", start/slotBlock*(slotHeader+slotBlock), wireSize(end)-1, wireSize(j.size)) {
-				return errDriveRange
-			}
-			at = start
-		case http.StatusOK:
-		default:
+		if resp.StatusCode != http.StatusOK {
 			return errSlotFrame
 		}
 		var h [slotHeader]byte
+		if _, err := io.ReadFull(resp.Body, h[:]); err != nil {
+			return err
+		}
+		if string(h[:8]) != slotMagic {
+			return errSlotFrame
+		}
+		seq := int64(binary.BigEndian.Uint64(h[9:]))
+		kind, size := h[8], int(binary.BigEndian.Uint32(h[17:]))
+		if seq < j.seq && (seq >= 0 || seq == -1 && kind == 'I') {
+			return errSlotPending
+		}
+		if seq != j.seq || uint(size) > slotMaxFrame {
+			return errSlotFrame
+		}
+		if !(kind == 'D' && size > 0 || (kind == 'E' || kind == 'F') && size == 0) {
+			return errSlotFrame
+		}
+		if resp.ContentLength >= 0 && resp.ContentLength != int64(slotHeader+size) {
+			return errSlotFrame
+		}
+		if j.kind == 0 {
+			j.kind, j.size, j.hit = kind, size, issued
+		} else if kind != j.kind || size != j.size {
+			return errSlotFrame
+		}
+		if _, err := io.CopyN(io.Discard, resp.Body, int64(*pos)); err != nil {
+			return err
+		}
 		for {
-			if _, err := io.ReadFull(resp.Body, h[:]); err != nil {
-				return err
-			}
-			if string(h[:8]) != slotMagic {
-				return errSlotFrame
-			}
-			seq := int64(binary.BigEndian.Uint64(h[9:]))
-			kind, size := h[8], int(binary.BigEndian.Uint32(h[17:]))
-			if seq < j.seq && (seq >= 0 || seq == -1 && kind == 'I') {
-				return errSlotPending
-			}
-			if seq != j.seq || uint(size) > slotMaxFrame || binary.BigEndian.Uint32(h[21:]) != uint32(at) {
-				return errSlotFrame
-			}
-			if !(kind == 'D' && size > 0 || (kind == 'E' || kind == 'F') && size == 0) {
-				return errSlotFrame
-			}
-			if j.kind == 0 {
-				j.kind, j.size, j.hit = kind, size, issued
-			} else if kind != j.kind || size != j.size {
-				return errSlotFrame
-			}
-			stop := cmp.Or(end, size)
-			block := make([]byte, min(slotBlock, size-at))
+			block := make([]byte, min(slotBlock, size-*pos))
 			if _, err := io.ReadFull(resp.Body, block); err != nil {
 				return err
 			}
-			if crc32.Checksum(block, blockCRC) != binary.BigEndian.Uint32(h[25:]) {
-				return errSlotFrame
-			}
-			at += len(block)
-			if at == stop && (at == size || resp.StatusCode == http.StatusPartialContent) {
+			if *pos+len(block) == size {
 				if _, err := io.ReadFull(resp.Body, h[:1]); err != io.EOF {
 					return cmp.Or[error](err, errSlotFrame)
 				}
 			}
-			if at > *pos {
-				out <- block // Each queue fits every block in its assigned span.
-				*pos = at
+			if len(block) != 0 {
+				j.data <- block // The queue fits every block in the frame.
+				*pos += len(block)
 			}
-			if at == stop {
+			if *pos == size {
 				return nil
 			}
 		}
@@ -382,16 +357,23 @@ func (r *slotReader) get(ctx context.Context, j *slotRead, read *mediaRead, pos 
 func (r *slotReader) fetch(ctx context.Context, j *slotRead) error {
 	ctx = context.WithValue(ctx, mediaHeadKey{}, (<-chan struct{})(j.head))
 	ctx = context.WithValue(ctx, spanRescueKey{}, func() bool { return isClosedChan(j.head) && !r.store.cooling() })
-	pos := 0
+	pos, resumes := 0, 0
 	var read mediaRead
 	for backoff := r.flushInterval / 4; ; backoff = min(backoff*2, 400*time.Millisecond) {
 		issued := time.Now()
-		err := r.get(ctx, j, &read, &pos, 0, j.data)
+		err := r.get(ctx, j, &read, &pos)
 		if err == nil || err == errSlotFrame || isAuthError(err) {
 			return err
 		}
-		if j.kind == 'D' { // Resume the verified prefix without metadata discovery.
-			break
+		if j.kind == 'D' {
+			if resumes == driveMaxAttempts {
+				return err
+			}
+			resumes++
+			if err := sleepContext(ctx, driveInitialBackoff); err != nil {
+				return err
+			}
+			continue
 		}
 		if isClosedChan(j.head) && r.remaining(j.promoted) <= 0 {
 			return errors.New("missing media sequence ", j.seq).Base(err)
@@ -406,34 +388,6 @@ func (r *slotReader) fetch(ctx context.Context, j *slotRead) error {
 			return ctx.Err()
 		}
 	}
-	resume := func(ctx context.Context, from, to int, read mediaRead, out chan<- []byte) error {
-		for attempt := 1; ; attempt++ {
-			err := r.get(ctx, j, &read, &from, to, out)
-			if err == nil || err == errSlotFrame || isAuthError(err) || attempt == driveMaxAttempts {
-				return err
-			}
-			if sleepContext(ctx, driveInitialBackoff) != nil {
-				return ctx.Err()
-			}
-		}
-	}
-	// Resume disjoint ranges in parallel, even without a readable successor.
-	mid := (pos + (j.size-pos)/2) / slotBlock * slotBlock
-	if mid <= pos || j.size-pos <= 256<<10 {
-		return resume(ctx, pos, j.size, read, j.data)
-	}
-	tail := make(chan []byte, (j.size-mid+slotBlock-1)/slotBlock)
-	g, ctx := errgroup.WithContext(ctx)
-	g.Go(func() error { return resume(ctx, mid, j.size, read, tail) })
-	g.Go(func() error { return resume(ctx, pos, mid, read, j.data) })
-	if err := g.Wait(); err != nil {
-		return err
-	}
-	close(tail)
-	for b := range tail {
-		j.data <- b
-	}
-	return nil
 }
 
 // Drain the ordered delivery queue in batches. Every clear in a batch must
