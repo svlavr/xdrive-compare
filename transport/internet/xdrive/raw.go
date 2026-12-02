@@ -461,7 +461,7 @@ func (s *rawStream) observeSlots(files driveFiles, width int, start time.Time) (
 	case lag > 6*time.Second:
 		s.limit.Store(max(rawMinFile, s.limit.Load()/2))
 	case lag > 0 && lag <= 3*time.Second:
-		s.limit.Store(min(rawMaxFile, s.limit.Load()+(128<<10)))
+		s.limit.Store(min(rawMaxFile, s.limit.Load()+(256<<10)))
 	}
 	return complete, nil
 }
