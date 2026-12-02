@@ -308,7 +308,7 @@ func (w *rawWindow) flushLimit(hasData bool) int {
 	if len(w.pending) >= rawSlots {
 		return 0
 	}
-	if !hasData && (w.unread >= rawReserve || len(w.pending) >= rawSlots-rawReserve) {
+	if !hasData && (w.unread >= 1 || len(w.pending) >= rawSlots-rawReserve) {
 		return 0
 	}
 	if w.unread >= rawReserve {
