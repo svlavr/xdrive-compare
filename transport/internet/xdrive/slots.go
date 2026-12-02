@@ -278,23 +278,32 @@ func (w *slotWriter) waitCredit(size int64) bool {
 		cancel()
 		now := time.Now()
 		w.nextCredit = now.Add(100 * time.Millisecond)
+		advanced := err == nil && ack.Seq > acked
+		cooling := (advanced || w.bulk != nil) && w.store.cooling()
+		if advanced && !cooling {
+			w.setRate(ack.Rate)
+		}
 		if a := w.bulk; a != nil {
 			switch {
-			case w.store.cooling():
+			case cooling:
 				a.interrupt("pressure", now)
 			case err != nil:
 				a.interrupt("error", now)
-			case ack.Seq > acked:
-				a.credit(acked, ack.Seq, now)
 			default:
-				a.checkQuiet(now)
+				a.activity(now, w.mediaSent-w.mediaAcked, int(size))
+				if advanced {
+					// The same watermark supplies both the new native cap and the
+					// retirement. Qualify its cap before it can decide a bracket.
+					a.checkBand(w.frame, now)
+					if w.through[ack.Seq%depth] > w.mediaAcked {
+						a.lastOffer = now
+					}
+					a.credit(acked, ack.Seq, now)
+				}
 			}
 		}
 		switch {
-		case err == nil && ack.Seq > acked:
-			if !w.store.cooling() {
-				w.setRate(ack.Rate)
-			}
+		case advanced:
 			w.mediaAcked = w.through[ack.Seq%depth]
 			w.acked.Store(ack.Seq)
 			w.markProgress()
@@ -384,7 +393,7 @@ func (w *slotWriter) gather(buf []byte, plan *bulkPlan) ([]byte, []byte) {
 		case p := <-w.input:
 			w.lastInput = time.Now()
 			if len(buf) == 0 && w.bulk != nil {
-				*plan = w.bulkPlan(w.lastInput)
+				*plan = w.bulkPlan(w.lastInput, 0)
 			}
 			if len(buf) != 0 {
 				p = append(buf, p...)
@@ -419,7 +428,7 @@ func (w *slotWriter) run() {
 		}()
 	}
 	for w.ctx.Err() == nil {
-		plan := w.bulkPlan(time.Now())
+		plan := w.bulkPlan(time.Now(), len(tail))
 		buf, rest := w.gather(tail, &plan)
 		if len(buf) == 0 || w.ctx.Err() != nil {
 			break

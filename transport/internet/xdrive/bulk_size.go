@@ -20,7 +20,25 @@ type bulkAssignment struct {
 	seq  int64
 	size int
 }
+type nativeBand struct{ low, high int }
+
+func (b nativeBand) include(n int) nativeBand {
+	if b.low == 0 || n < b.low {
+		b.low = n
+	}
+	b.high = max(b.high, n)
+	return b
+}
+func (b nativeBand) merge(other nativeBand) nativeBand {
+	if other.low > 0 {
+		return b.include(other.low).include(other.high)
+	}
+	return b
+}
+func (b nativeBand) stable() bool { return b.low > 0 && int64(b.high)*100 <= int64(b.low)*115 }
+
 type bulkSample struct {
+	band            nativeBand
 	frames, credits int
 	bytes, native   int64
 	elapsed, worst  time.Duration
@@ -51,18 +69,23 @@ var bulkWriterID atomic.Uint64
 
 // Owned entirely by slotWriter.run, including its synchronous credit reads.
 type bulkSizer struct {
-	unavailableBatches                              int
-	fallbackCredits, fallbackFrames                 int64
-	ctx                                             context.Context
-	lastSize                                        int
-	sid, generation                                 uint64
-	role, state                                     string
-	chosen, incumbent, trial                        int
-	records                                         []bulkAssignment
-	sample, base, test                              bulkSample
-	lastCredit, lastOffer, began                    time.Time
-	lastPlan                                        bulkPlan
-	mediaFrames, fullMedia, eligibleMedia, advances int64
+	busyGap                                           bool
+	busyGaps                                          int64
+	anchor, rejected                                  nativeBand
+	rejectedPct, bandResets, observedNative, buffered int
+	outstanding                                       int64
+	unavailableBatches                                int
+	fallbackCredits, fallbackFrames                   int64
+	ctx                                               context.Context
+	lastSize                                          int
+	sid, generation                                   uint64
+	role, state                                       string
+	chosen, incumbent, trial                          int
+	records                                           []bulkAssignment
+	sample, base, test                                bulkSample
+	lastCredit, lastOffer, began                      time.Time
+	lastPlan                                          bulkPlan
+	mediaFrames, fullMedia, eligibleMedia, advances   int64
 }
 
 func newBulkSizer(dir slotDirection) *bulkSizer {
@@ -83,15 +106,18 @@ func (a *bulkSizer) emit(stage, reason string, now time.Time) {
 		" old_pct=", a.incumbent, " trial_pct=", a.trial, " chosen_pct=", a.chosen, " native_bytes=", a.lastPlan.native,
 		" target_bytes=", a.lastPlan.target, " frames=", s.frames, " credits=", s.credits, " bytes=", s.bytes, " elapsed_ms=", s.elapsed.Milliseconds(),
 		" bps=", s.speed(), " max_gap_ms=", s.worst.Milliseconds(), " media_frames=", a.mediaFrames, " full_media=", a.fullMedia,
-		" eligible_media=", a.eligibleMedia, " credit_advances=", a.advances, " applied_pct=", a.lastPlan.pct, " frame_bytes=", a.lastSize, " assignment_generation=", a.lastPlan.generation, " fallback_credits=", a.fallbackCredits, " fallback_frames=", a.fallbackFrames)
+		" eligible_media=", a.eligibleMedia, " credit_advances=", a.advances, " applied_pct=", a.lastPlan.pct, " frame_bytes=", a.lastSize, " assignment_generation=", a.lastPlan.generation, " fallback_credits=", a.fallbackCredits, " fallback_frames=", a.fallbackFrames,
+		" band_min=", a.anchor.low, " band_max=", a.anchor.high, " cohort_min=", s.band.low, " cohort_max=", s.band.high,
+		" observed_native=", a.observedNative, " outstanding_bytes=", a.outstanding, " buffered_bytes=", a.buffered, " band_resets=", a.bandResets, " busy_gaps=", a.busyGaps)
 }
-func (w *slotWriter) bulkPlan(now time.Time) bulkPlan {
+func (w *slotWriter) bulkPlan(now time.Time, buffered int) bulkPlan {
 	p := bulkPlan{native: w.frame, target: w.frame, pct: 100}
 	if a := w.bulk; a != nil {
 		if w.store.cooling() {
 			a.interrupt("pressure", now)
 		} else {
-			a.checkQuiet(now)
+			a.activity(now, w.mediaSent-w.mediaAcked, buffered)
+			a.checkBand(w.frame, now)
 		}
 		pct := a.chosen
 		if a.state == "trial" && bulkTarget(w.frame, a.trial) >= bulkTarget(w.frame, a.incumbent) {
@@ -110,6 +136,7 @@ func (a *bulkSizer) assigned(seq int64, size int, p bulkPlan, now time.Time) {
 		return
 	}
 	a.mediaFrames++
+	a.lastOffer = now // All ordinary media is evidence of activity, including partial frames.
 	if size == p.target {
 		a.fullMedia++
 	}
@@ -155,6 +182,28 @@ func (a *bulkSizer) enter(state string, pct int, now time.Time) {
 	a.lastCredit = time.Time{}
 	a.sample = bulkSample{}
 }
+
+// All authority over native frame size remains in setRate. Abort a bracket
+// before gathering at a newly observed rate outside the shared 15% envelope.
+func (a *bulkSizer) checkBand(n int, now time.Time) {
+	a.observedNative = n
+	if a.anchor.low == 0 || (a.state != "trial" && a.state != "confirm") {
+		return
+	}
+	b := a.anchor.include(n)
+	if !b.stable() {
+		a.bandChanged(now)
+		return
+	}
+	a.anchor = b
+}
+func (a *bulkSizer) bandChanged(now time.Time) {
+	a.bandResets++
+	a.chosen = a.incumbent
+	a.emit("result", "band_change", now)
+	a.anchor = nativeBand{}
+	a.enter("base", a.incumbent, now)
+}
 func (a *bulkSizer) interrupt(reason string, now time.Time) {
 	if a.began.IsZero() {
 		return
@@ -162,25 +211,38 @@ func (a *bulkSizer) interrupt(reason string, now time.Time) {
 	a.chosen = 100
 	a.emit("result", reason, now)
 	a.incumbent, a.trial = 100, 75
+	a.anchor, a.rejected = nativeBand{}, nativeBand{}
+	a.rejectedPct = 0
 	a.enter("base", 100, now)
 	a.began, a.lastOffer = time.Time{}, time.Time{}
 }
-func (a *bulkSizer) checkQuiet(now time.Time) {
-	if !a.lastOffer.IsZero() && now.Sub(a.lastOffer) >= 10*time.Second {
+func (a *bulkSizer) activity(now time.Time, outstanding int64, buffered int) {
+	a.outstanding, a.buffered = outstanding, buffered
+	busy := outstanding > 0 || buffered > slotInlineLimit
+	gap := busy && !a.lastOffer.IsZero() && now.Sub(a.lastOffer) >= 10*time.Second
+	if gap && !a.busyGap {
+		a.busyGaps++
+	}
+	a.busyGap = gap
+	if !busy && !a.lastOffer.IsZero() && now.Sub(a.lastOffer) >= 10*time.Second {
 		a.interrupt("quiet", now)
 	} else if a.state != "settled" && !a.began.IsZero() && now.Sub(a.began) >= 45*time.Second {
-		a.interrupt("unexposed", now)
+		reason := "unexposed"
+		if busy {
+			reason = "blocked"
+		}
+		a.interrupt(reason, now)
 	}
 }
 func (a *bulkSizer) credit(old, seq int64, now time.Time) {
 	a.advances++
-	a.checkQuiet(now)
 	depth := int64(len(a.records))
 	if seq <= old || seq-old > depth {
 		return
 	}
 	var frames, unavailable int
 	var bytes, native int64
+	var band nativeBand
 	for n := old + 1; n <= seq; n++ {
 		r := a.records[n%depth]
 		if r.seq != n || r.generation != a.generation {
@@ -202,6 +264,7 @@ func (a *bulkSizer) credit(old, seq int64, now time.Time) {
 			return
 		}
 		frames++
+		band = band.include(r.native)
 		bytes += int64(r.size)
 		native += int64(r.native)
 	}
@@ -227,6 +290,27 @@ func (a *bulkSizer) credit(old, seq int64, now time.Time) {
 		return
 	}
 	a.unavailableBatches = 0
+	a.lastOffer = now
+	if a.state == "trial" || a.state == "confirm" {
+		if a.anchor.low != 0 && !a.anchor.merge(band).stable() {
+			a.bandChanged(now)
+			return
+		}
+		a.anchor = a.anchor.merge(band)
+	}
+	combined := a.sample.band.merge(band)
+	if !combined.stable() {
+		// A jump inside a cumulative credit cannot be separated in time. A
+		// stable new batch can establish the subsequent interval's clock.
+		a.bandResets++
+		a.sample = bulkSample{}
+		a.lastCredit = time.Time{}
+		if !band.stable() {
+			return
+		}
+		combined = band
+	}
+	a.sample.band = combined
 	prev := a.lastCredit
 	a.lastCredit = now
 	if prev.IsZero() {
@@ -246,13 +330,18 @@ func (a *bulkSizer) credit(old, seq int64, now time.Time) {
 	if a.state == "settled" && s.frames < 48 {
 		return
 	}
-	if s.frames < 4 || s.credits < 3 {
+	minFrames := 4
+	if a.state == "base" {
+		minFrames = 8
+	}
+	if s.frames < minFrames || s.credits < 3 {
 		return
 	}
 	a.emit("sample", "credit", now)
 	switch a.state {
 	case "base":
 		a.base = *s
+		a.anchor = s.band
 		a.enter("trial", a.trial, now)
 		a.emit("trial", "explore", now)
 	case "trial":
@@ -267,6 +356,13 @@ func (a *bulkSizer) credit(old, seq int64, now time.Time) {
 		}
 		a.emit("result", reason, now)
 		a.incumbent = a.chosen
+		if reason == "loss" {
+			a.rejected, a.rejectedPct = a.anchor, a.trial
+		} else {
+			a.rejected = nativeBand{}
+			a.rejectedPct = 0
+		}
+		a.anchor = nativeBand{}
 		if old == 100 && a.incumbent == 75 {
 			a.trial = 50
 			a.enter("base", 75, now)
@@ -274,6 +370,13 @@ func (a *bulkSizer) credit(old, seq int64, now time.Time) {
 			a.enter("settled", a.incumbent, now)
 		}
 	case "settled":
+		if a.rejectedPct == a.trial && a.rejected.low > 0 && a.rejected.merge(s.band).stable() {
+			a.emit("result", "same_band", now)
+			a.sample = bulkSample{}
+			return
+		}
+		a.rejected = nativeBand{}
+		a.rejectedPct = 0
 		a.emit("trial", "recheck", now)
 		a.incumbent, a.trial = 100, 75
 		a.enter("base", 100, now)
