@@ -53,6 +53,7 @@ type mediaRead struct {
 	head          <-chan struct{}
 	store         *driveStorage
 	consume       func(*http.Response) error
+	dispatch      func(int) // Optional per-stream experiment observes each physical media GET.
 }
 
 type driveLane int
@@ -91,8 +92,9 @@ type driveShared struct {
 	mu                       sync.Mutex
 	coolUntil                time.Time
 	coolDelay                time.Duration
-	nextStart                time.Time // Spaced starts only while recovering from quota pressure.
-	nextLookahead            time.Time // Healthy window GET dispatches across sessions of this profile.
+	nextStart                time.Time     // Spaced starts only while recovering from quota pressure.
+	feedbackPressure         chan struct{} // Lazy subscription for parked experimental readers.
+	nextLookahead            time.Time     // Healthy window GET dispatches across sessions of this profile.
 	recovery                 atomic.Pointer[recoveryTurns]
 	tokenLock                chan struct{}
 }
@@ -288,6 +290,10 @@ func (s *driveStorage) delayRequests(h http.Header) {
 		errors.LogDebug(context.Background(), "xdrive quota pause ", max(delay, retry), "; request spacing ", s.coolDelay/40)
 	}
 	s.coolUntil = now.Add(max(delay, retry))
+	if s.feedbackPressure != nil {
+		close(s.feedbackPressure)
+		s.feedbackPressure = nil
+	}
 	if s.recovery.Load() == nil {
 		turns := new(recoveryTurns)
 		for i := range turns {
@@ -595,6 +601,9 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 			}
 			driveEvent(ctx, trace.slot, trace.publication, "http_dispatch", " rid=", requestID, " kind=", kind, " op=", cmp.Or(trace.op, "-"),
 				" method=", method, " lane=", laneName, " recovery=", turn != nil, " attempt=", attempt, " admit=", dispatch.Sub(queued))
+		}
+		if stream != nil && stream.dispatch != nil {
+			stream.dispatch(attempt)
 		}
 		resp, err := s.clients[lane].Do(req)
 		if requestID != 0 {

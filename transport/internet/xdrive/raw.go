@@ -150,6 +150,7 @@ type rawStream struct {
 	*Conn
 	*rawBank
 	store                         *driveStorage
+	feedback                      *rawFeedback
 	sessionTTL                    time.Duration
 	session                       string
 	local                         bankSide
@@ -175,6 +176,7 @@ func newRawStream(ctx context.Context, store *driveStorage, ttl time.Duration, s
 		_, err := s.observeSlots(discovery, rawWindowReads, time.Time{})
 		s.failOn(err)
 	}
+	s.feedback = newRawFeedback(s)
 	s.view.Store(new(rawView))
 	s.through.Store(-1)
 	s.limit.Store(rawMinFile)
@@ -266,6 +268,9 @@ func (s *rawStream) poll(endReads context.CancelFunc) (err error) {
 			}
 		}
 		s.view.Store(v)
+		if s.feedback != nil {
+			s.feedback.list(v, time.Now())
+		}
 		if v.gone || v.ended {
 			endReads()
 			s.inputStop.Close()
@@ -627,6 +632,7 @@ func (f *driveFile) generation() (int64, bool) {
 type rawWindowJob struct {
 	*rawSlot
 	*receiveWindow
+	feedback      *rawFeedback
 	seq           int64
 	head, started chan struct{}
 	body          []byte // Only the GET worker writes, and never rewrites a published prefix.
@@ -645,8 +651,16 @@ type receiveWindow struct {
 
 func (j *rawWindowJob) publish(n int) {
 	j.Lock()
+	first := j.feedback != nil && len(j.prefix) == 0
 	j.prefix = j.body[:n:n]
+	var ready time.Time
+	if first {
+		ready = time.Now()
+	}
 	j.Unlock()
+	if first {
+		j.feedback.prefix(j.seq, ready)
+	}
 	if isClosedChan(j.head) {
 		j.Signal()
 	}
@@ -663,14 +677,21 @@ func (s *rawStream) readWindow(ctx context.Context) {
 	receipts.SetLimit(rawSlots)
 	defer receipts.Wait()
 	defer reads.Wait()
+	if s.feedback != nil {
+		defer s.feedback.stop()
+		reads.Go(func() { s.feedback.supervise(ctx) })
+	}
 	defer cancel()
 
 	w := &receiveWindow{Notifier: signal.NewNotifier(), through: -1}
 	var jobs [rawWindowReads]*rawWindowJob
 	var last *rawWindowJob
 	start := func(seq int64) *rawWindowJob {
+		if s.feedback != nil {
+			s.feedback.started(seq)
+		}
 		slot := s.slot(s.local.peer(), seq)
-		j := &rawWindowJob{seq: seq, rawSlot: slot, receiveWindow: w, head: make(chan struct{}), started: make(chan struct{})}
+		j := &rawWindowJob{feedback: s.feedback, seq: seq, rawSlot: slot, receiveWindow: w, head: make(chan struct{}), started: make(chan struct{})}
 		previous := last
 		last = j
 		reads.Go(func() {
@@ -681,6 +702,9 @@ func (s *rawStream) readWindow(ctx context.Context) {
 				w.through = max(w.through, seq)
 			}
 			w.Unlock()
+			if s.feedback != nil && err == nil {
+				s.feedback.verified(seq, time.Now())
+			}
 			w.Signal()
 		})
 		return j
@@ -691,12 +715,18 @@ func (s *rawStream) readWindow(ctx context.Context) {
 	for seq := int64(0); ctx.Err() == nil; seq++ {
 		i := seq % rawWindowReads
 		job := jobs[i]
+		if s.feedback != nil {
+			s.feedback.promote(seq, time.Now())
+		}
 		close(job.head)
 		if err := s.deliverHead(ctx, job); err != nil {
 			if ctx.Err() == nil && err != errBankClosed {
 				s.fail(err)
 			}
 			return
+		}
+		if s.feedback != nil {
+			s.feedback.ordered(seq, len(job.body), time.Now())
 		}
 		s.markProgress()
 		jobs[i] = start(seq + rawWindowReads)
@@ -798,7 +828,18 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job, previous *rawWindow
 	var failingSince time.Time
 	prefix := rawMIME + "data-" + number + "-"
 	read := &mediaRead{head: job.head, store: s.store}
+	var attempts int
+	var offHead, cleanOld bool
+	if f := s.feedback; f != nil {
+		read.dispatch = func(attempt int) {
+			attempts++
+			offHead = f.dispatch(job.seq, attempt)
+		}
+	}
 	read.consume = func(resp *http.Response) (err error) {
+		if s.feedback != nil {
+			cleanOld = job.body == nil && olderSlotMedia(resp, job.seq)
+		}
 		complete, err = job.receive(resp, prefix)
 		return err
 	}
@@ -806,6 +847,7 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job, previous *rawWindow
 	target := filesURL + "/" + job.id + "?alt=media&supportsAllDrives=true"
 	for ctx.Err() == nil {
 		before := len(job.prefix)
+		attempts, cleanOld = 0, false
 		_, err := s.store.request(ctx, mediaLane, http.MethodGet, target, "", nil, 0, nil)
 		if err == errDriveScope || isAuthError(err) {
 			return err
@@ -816,6 +858,11 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job, previous *rawWindow
 				return nil
 			}
 			driveEvent(ctx, job.key, label, "window_stale")
+			if cleanOld && offHead && attempts == 1 {
+				if err := s.feedback.repeat(ctx, job); err != nil {
+					return err
+				}
+			}
 		}
 		switch {
 		case err == nil && before == 0:
@@ -826,6 +873,9 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job, previous *rawWindow
 			return errors.New("timed out reading Drive sequence ", job.seq).Base(err)
 		}
 		if err != nil {
+			if s.feedback != nil {
+				s.feedback.interrupt("error", time.Now())
+			}
 			// A progressing response or a stalled connection with an alternate
 			// lane can resume immediately. Back off repeated no-progress errors.
 			if len(job.prefix) == before && !(errors.Cause(err) == errStalled && read.stalled != nil) {
