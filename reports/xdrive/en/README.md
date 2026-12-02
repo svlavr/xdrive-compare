@@ -4,9 +4,9 @@
 
 [Русская версия](../ru/README.md)
 
-This archive covers author versions `.110` through `.129`, including local fixtures and live Drive runs. The synchronized author `.132` source has a separate [Chrome baseline](../browser/132-20261202/summary-en.md) with Xray timings and Drive API snapshots.
+The archive includes local fixtures and live Google Drive runs for author versions `.110` through `.132`.
 
-The public data contains **218 runs**. The ledger retains startup diagnoses, partial transfers and controls. The tested variants are documented in **49** draft PRs in this fork, plus **2** previously merged author PRs and a setup-only report.
+The public data contains **220 runs**. The ledger retains startup diagnoses, partial transfers and controls. The tested variants are documented in **49** draft PRs in this fork, plus **2** previously merged author PRs and a setup-only report.
 
 ## Main findings
 
@@ -55,6 +55,7 @@ The public data contains **218 runs**. The ledger retains startup diagnoses, par
 - [`.127`](builds/127-0.md) — 4 application ledger rows, 0 separate build reports.
 - [`.128`](builds/128-0.md) — 1 application ledger rows, 0 separate build reports.
 - [`.129`](builds/129-0.md) — 5 application ledger rows, 1 separate build reports.
+- [`.132`](builds/132-0.md) — 2 Chrome runs, including the diagnostic attempt and clean control.
 - [Early runs with no verified release identifier](builds/unassigned.md)
 
 ## Tested builds and PRs
@@ -115,7 +116,7 @@ The public data contains **218 runs**. The ledger retains startup diagnoses, par
 ## Data downloads
 
 - [Runs](../data/runs.csv), [application observations](../data/request-results.csv), and [run-to-build index](../data/build-runs.csv). Join the exports on `public_id`. The run-to-build index distinguishes an exact executable match from a related comparison.
-- [Direct Drive probes](../data/drive-api-probes.csv), [API requests by phase](../data/drive-api-phases.csv), and [quota estimates](../data/drive-quota.csv). A zero means zero captured events. A blank means a comparable count is unavailable.
+- [Direct Drive probes](../data/drive-api-probes.csv), [LIST snapshots](../data/drive-api-snapshots.csv), [API requests by phase](../data/drive-api-phases.csv), and [quota estimates](../data/drive-quota.csv). A zero means zero captured events. A blank means a comparable count is unavailable.
 - [Go benchmark samples](../data/go-benchmarks.csv) and [full comparative report](overview.md).
 
 ## Adding a measured build
@@ -124,7 +125,7 @@ The public data contains **218 runs**. The ledger retains startup diagnoses, par
 
 A is INIT retry. B is split ACK credit. C is metadata ACK. D is early flush. E is receive lookahead. F is retry adaptation. G and H are writer sizing on `.125` and `.110`. I is buffers. J is inline publication and its variants. K is the ten-slot window. L is `.124` write confirmation and bounds. M is instrumentation. N is stagger. O is the growth step. P is multipart. R is early framing and I/O variants. `125.C1+D1` records its combined build explicitly.
 
-Keep existing `public_id` values and assign the next ID to new runs. Record the source, artifact SHA-256, environment, settings and outcomes in both language folders. Then update the shared data and relevant charts. Preserve `reports/xdrive/` when synchronizing `main` with the author.
+Keep existing `public_id` values and assign the next ID to new runs. Record the source, artifact SHA-256, environment, settings and outcomes in both language folders. Append the run to the shared ledgers. Keep browser modes in the report for the same executable. Store detailed exports under `data/` with the `public_id` in the filename, for example `run-220-chrome-timing.csv`. Then update the summary and relevant charts. Preserve `reports/xdrive/` when synchronizing `main` with the author.
 
 ## Entries without a separate code PR
 

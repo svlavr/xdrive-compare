@@ -821,3 +821,11 @@ run-064,server,active,resumable_init,773,логические старты
 run-064,server,active,resumable_data,773,логические старты
 run-064,server,read_lanes,head,572,логические старты
 run-064,server,read_lanes,window,2653,логические старты
+run-219,client,outside_loaded_navigation,media_get,405,логические старты
+run-219,client,loaded_navigation,media_get,132,логические старты
+run-219,server,outside_loaded_navigation,media_get,327,логические старты
+run-219,server,loaded_navigation,media_get,36,логические старты
+run-220,client,outside_loaded_navigation,media_get,252,логические старты
+run-220,client,loaded_navigation,media_get,125,логические старты
+run-220,server,outside_loaded_navigation,media_get,250,логические старты
+run-220,server,loaded_navigation,media_get,35,логические старты
