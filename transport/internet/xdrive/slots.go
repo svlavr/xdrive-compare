@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"net/http"
 	"regexp"
@@ -22,7 +21,7 @@ import (
 )
 
 const (
-	slotMagic        = "XDRVGET1"
+	slotMagic        = "XDRVGETN"
 	slotHeader       = 64
 	slotBlock        = 16 << 10
 	slotMaxFrame     = 2 << 20
@@ -36,7 +35,6 @@ var (
 	errWriteStopped = errors.New("write stopped")
 	errSlotPending  = errors.New("slot not published yet")
 	errSlotFrame    = errors.New("invalid media frame")
-	blockCRC        = crc32.MakeTable(crc32.Castagnoli)
 )
 
 type ring struct {
@@ -143,7 +141,6 @@ func frameBody(kind byte, seq int64, payload []byte) []byte {
 		binary.BigEndian.PutUint64(h[9:], uint64(seq))
 		binary.BigEndian.PutUint32(h[17:], uint32(len(payload)))
 		binary.BigEndian.PutUint32(h[21:], uint32(offset))
-		binary.BigEndian.PutUint32(h[25:], crc32.Checksum(block, blockCRC))
 		copy(wire[pos+slotHeader:], block)
 		offset += len(block)
 		pos += slotHeader + len(block)
@@ -356,9 +353,6 @@ func (r *slotReader) get(ctx context.Context, j *slotRead, read *mediaRead, pos 
 			block := make([]byte, min(slotBlock, size-at))
 			if _, err := io.ReadFull(resp.Body, block); err != nil {
 				return err
-			}
-			if crc32.Checksum(block, blockCRC) != binary.BigEndian.Uint32(h[25:]) {
-				return errSlotFrame
 			}
 			at += len(block)
 			if at == stop && (at == size || resp.StatusCode == http.StatusPartialContent) {
