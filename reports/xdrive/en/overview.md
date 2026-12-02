@@ -2,7 +2,7 @@
 
 [Русская версия](../ru/overview.md)
 
-The archive covers 220 recorded launches, 3,481 request or transfer observations, 408 direct Drive API observations, 10 LIST snapshots, 48 Go benchmark samples and 959,969 normalized peer trace rows through 2 December 2026. Repeated copies of an observation in a summary remain one observation. The primary evidence is the original run receipt, the application observation or the explicit HTTP response. The run IDs in the [complete ledger](../data/runs.csv) identify each source.
+The archive covers 224 recorded launches, 3,497 request or transfer observations, 408 direct Drive API observations, 38 LIST snapshots, 48 Go benchmark samples and 965,630 normalized peer trace rows through 2 December 2026. Repeated copies of an observation in a summary remain one observation. The primary evidence is the original run receipt, the application observation or the explicit HTTP response. The run IDs in the [complete ledger](../data/runs.csv) identify each source.
 
 [Report index, build reports and data downloads](README.md)
 
@@ -23,6 +23,8 @@ The latest campaign supplied **64 recorded starts** on two VPS and real Google D
 ## Chrome control for .132
 
 Two Chrome runs were recorded on two VPSs through Google Drive. In the clean control the document started in **13.54 s** cold, **4.44 s** warm, and **5.91 s** during two 16 MiB downloads. All 40 page assets and both downloads verified. [Baseline 132.0](builds/132-0.md)
+
+Both versions completed every normal-page navigation in two paired passes. `.110` reached the load event first in all eight paired navigations. The heavier first page loaded in **24.70–26.36 s** on `.110` and **36.24–36.41 s** on `.132` with nearly identical Chrome transfer volume. [Comparison of .110 and .132](builds/132-0.md#ordinary-web-navigation)
 
 ## Historical `.110` and `.121` on the two VPS
 

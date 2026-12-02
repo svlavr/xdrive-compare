@@ -829,3 +829,7 @@ run-220,client,outside_loaded_navigation,media_get,252,логические ст
 run-220,client,loaded_navigation,media_get,125,логические старты
 run-220,server,outside_loaded_navigation,media_get,250,логические старты
 run-220,server,loaded_navigation,media_get,35,логические старты
+run-222,client,public_browser_run,media_get,219,логические старты
+run-222,server,public_browser_run,media_get,260,логические старты
+run-223,client,public_browser_run,media_get,234,логические старты
+run-223,server,public_browser_run,media_get,258,логические старты

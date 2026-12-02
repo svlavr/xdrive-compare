@@ -48,7 +48,8 @@ def main():
     parser.add_argument("--count", type=int, default=10)
     parser.add_argument("--interval", type=float, default=6)
     args = parser.parse_args()
-    since = (args.run_dir / "direct.json").stat().st_mtime - 120
+    direct = args.run_dir / "direct.json"
+    since = (direct.stat().st_mtime if direct.exists() else args.run_dir.stat().st_ctime) - 120
     api = DriveRunFolder(*load_private_settings(args.oauth))
     known = None
     token = api.get_token()

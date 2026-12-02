@@ -120,7 +120,7 @@ def stop_forward(proc):
             proc.wait()
 
 
-def configs(client, folder, socks, vless, origin):
+def configs(client, folder, socks, vless, target_rule):
     pair = client.shell(client.root + "/xray vlessenc").decode()
     keys = [re.search(r'"' + name + r'":\s*"([^"]+)"', pair) for name in ("encryption", "decryption")]
     if not all(keys):
@@ -137,7 +137,7 @@ def configs(client, folder, socks, vless, origin):
         {"log": log,
          "inbounds": [{"protocol": "socks", "listen": "127.0.0.1", "port": socks}],
          "routing": {"rules": [
-             {"ip": ["127.0.0.1/32"], "port": str(origin), "outboundTag": "drive"},
+             {**target_rule, "outboundTag": "drive"},
              {"network": "tcp,udp", "outboundTag": "block"},
          ]},
          "outbounds": [{"protocol": "vless", "settings": {"address": "127.0.0.1", "port": vless,
@@ -157,7 +157,9 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     for name in ("client", "server", "source"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--public-sites", type=Path, help="JSON suite of public HTTPS pages and allowed domains")
     args = parser.parse_args()
+    suite = json.loads(args.public_sites.read_text(encoding="utf-8")) if args.public_sites else None
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
     root = "/var/tmp/xdrive-browser-" + uuid.uuid4().hex[:12]
@@ -188,23 +190,33 @@ def main():
             print("Both VPS scripts and binary verified", flush=True)
             folder.create()
             print("Dedicated Drive folder created", flush=True)
-            origin, vless = server.free_ports(2)
             socks, = client.free_ports(1)
-            pin = server.cli("origin", str(origin)).decode().strip()
-            server.wait_port(origin)
-            direct_port = server.forward(origin, stack)
             browser = ["node", str(TOOLS / "browser.mjs"), str(args.chrome), str(args.output)]
-            run([*browser, str(direct_port), pin, "-", "direct"], timeout=105)
-            print("Direct Chrome control captured", flush=True)
-            client_config, server_config = configs(client, folder, socks, vless, origin)
+            if suite:
+                vless, = server.free_ports(1)
+                origin, pin = "-", "-"
+                target_rule = {"domain": ["domain:" + value for value in suite["allowed_domains"]], "port": "443"}
+                receipt["public_suite"] = args.public_sites.name
+            else:
+                origin, vless = server.free_ports(2)
+                pin = server.cli("origin", str(origin)).decode().strip()
+                server.wait_port(origin)
+                direct_port = server.forward(origin, stack)
+                run([*browser, str(direct_port), pin, "-", "direct"], timeout=105)
+                print("Direct Chrome control captured", flush=True)
+                target_rule = {"ip": ["127.0.0.1/32"], "port": str(origin)}
+            client_config, server_config = configs(client, folder, socks, vless, target_rule)
             server.cli("xray", data=json.dumps(server_config).encode())
             client.cli("xray", data=json.dumps(client_config).encode())
             client.wait_port(socks)
             socks_port = client.forward(socks, stack)
             print("Chrome is measuring the live XDrive session", flush=True)
-            run([*browser, str(origin), pin, str(socks_port), "drive"], timeout=330)
-            drive = json.loads((args.output / "drive.json").read_text())
-            receipt["completed"] = not (drive.get("error") or any(p.get("error") for p in drive["phases"]))
+            mode = "public" if suite else "drive"
+            extra = [str(args.public_sites.resolve())] if suite else []
+            run([*browser, str(origin), pin, str(socks_port), mode, *extra], timeout=390 if suite else 330)
+            drive = json.loads((args.output / (mode + ".json")).read_text())
+            receipt["completed"] = not (drive.get("error") or any(
+                p.get("error") or p.get("navigationError") for p in drive["phases"]))
         except ExperimentError as error:
             receipt["error"] = str(error)
         except Exception as error:

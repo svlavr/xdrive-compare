@@ -6,7 +6,7 @@
 
 The archive includes local fixtures and live Google Drive runs for author versions `.110` through `.132`.
 
-The public data contains **220 runs**. The ledger retains startup diagnoses, partial transfers and controls. The tested variants are documented in **49** draft PRs in this fork, plus **2** previously merged author PRs and a setup-only report.
+The public data contains **224 runs**. The ledger retains startup diagnoses, partial transfers and controls. The tested variants are documented in **49** draft PRs in this fork, plus **2** previously merged author PRs and a setup-only report.
 
 ## Main findings
 
@@ -40,7 +40,7 @@ The public data contains **220 runs**. The ledger retains startup diagnoses, par
 
 ## Baseline and family reports
 
-- [`.110`](builds/110-0.md) — 58 application ledger rows, 2 separate build reports.
+- [`.110`](builds/110-0.md) — 60 application ledger rows, 2 separate build reports.
 - [`.112`](builds/112-0.md) — 0 application ledger rows, 6 separate build reports.
 - [`.113`](builds/113-0.md) — 0 application ledger rows, 5 separate build reports.
 - [`.115`](builds/115-0.md) — 7 application ledger rows, 0 separate build reports.
@@ -55,7 +55,7 @@ The public data contains **220 runs**. The ledger retains startup diagnoses, par
 - [`.127`](builds/127-0.md) — 4 application ledger rows, 0 separate build reports.
 - [`.128`](builds/128-0.md) — 1 application ledger rows, 0 separate build reports.
 - [`.129`](builds/129-0.md) — 5 application ledger rows, 1 separate build reports.
-- [`.132`](builds/132-0.md) — 2 Chrome runs, including the diagnostic attempt and clean control.
+- [`.132`](builds/132-0.md) — 4 Chrome runs, two on the fixture and two navigating ordinary web pages.
 - [Early runs with no verified release identifier](builds/unassigned.md)
 
 ## Tested builds and PRs
@@ -125,7 +125,7 @@ The public data contains **220 runs**. The ledger retains startup diagnoses, par
 
 A is INIT retry. B is split ACK credit. C is metadata ACK. D is early flush. E is receive lookahead. F is retry adaptation. G and H are writer sizing on `.125` and `.110`. I is buffers. J is inline publication and its variants. K is the ten-slot window. L is `.124` write confirmation and bounds. M is instrumentation. N is stagger. O is the growth step. P is multipart. R is early framing and I/O variants. `125.C1+D1` records its combined build explicitly.
 
-Keep existing `public_id` values and assign the next ID to new runs. Record the source, artifact SHA-256, environment, settings and outcomes in both language folders. Append the run to the shared ledgers. Keep browser modes in the report for the same executable. Store detailed exports under `data/` with the `public_id` in the filename, for example `run-220-chrome-timing.csv`. Then update the summary and relevant charts. Preserve `reports/xdrive/` when synchronizing `main` with the author.
+Keep existing `public_id` values and assign the next ID to new runs. Record the source, artifact SHA-256, environment, settings and outcomes in both language folders. Append the run to the shared ledgers. Keep browser modes in the report for the same executable. Store detailed exports under `data/` with the `public_id` in the filename, for example `run-220-chrome-timing.csv`. Publish page aliases, VPS roles and elapsed times. Keep source URLs, locations and wall-clock timestamps local. Then update the summary and relevant charts. Preserve `reports/xdrive/` when synchronizing `main` with the author.
 
 ## Entries without a separate code PR
 

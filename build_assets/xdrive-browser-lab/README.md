@@ -26,3 +26,11 @@ python -B "$lab/analyze.py" $runDir $publicOutput
 ```
 
 The timing export uses milliseconds relative to the cold navigation start. The earlier Chrome control has negative times. HTTP logical starts use `http_dispatch`. Fast successful LIST responses are sparsely logged, so the trace cannot establish full Google Cloud project usage. In the export, Drive and VPS timestamps use the midpoint of the matching SSH offset bounds. They are estimates. Same-peer intervals do not depend on clock alignment.
+
+## Public-site comparison
+
+Pass `--public-sites $sitesJson` to `run.py` to open an operator-supplied list of public HTTPS pages. Keep the suite outside the public archive. Its JSON has an `allowed_domains` array and a `pages` array of objects with `label` and `url` fields. This mode uses each site's regular TLS certificate and the same two VPSs. Each trial gets a fresh browser profile and Drive folder. Chrome keeps its normal cache within the trial and attempts one viewport of scrolling after the load event. The XDrive proxy forwards only the domains and CDN suffixes declared in the suite. Run one version at a time and reverse the version order for the second pair.
+
+During the Chrome run, `drive_snapshot.py --oauth $oauthProfile --run-dir $runDir` samples the isolated Drive folder. After the run, use `python -B "$lab/public_results.py" $runDir $publicOutput --suite $sitesJson`. Public outputs use page aliases, origin roles and elapsed times. The export separates first byte, DOMContentLoaded, load completion, page response sizes and Chrome network errors. Ordinary public pages can change between visits. Use the same URLs and page order and retain incomplete or failed attempts. Stock `.110` reports media spans and `.132` reports logical media GET starts.
+
+Record each trial in the shared XDrive ledgers and in the build report for the matching executable. Keep detailed exports in `reports/xdrive/data/` under the assigned `public_id`.
